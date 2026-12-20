@@ -1,0 +1,9 @@
+{
+  "terminal.integrated.profiles.windows": {
+    "Windows PowerShell": {
+      "path": "${env:windir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "icon": "terminal-powershell"
+    }
+  },
+  "terminal.integrated.defaultProfile.windows": "Windows PowerShell"
+}
