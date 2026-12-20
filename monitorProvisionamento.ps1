@@ -445,23 +445,58 @@ function Read-NomeMaquina {
     if ($popup.ShowDialog()) { $campo.Text }
 }
 
+# Área livre do monitor em que a janela está, sem a barra de tarefas, na unidade
+# de medida da janela.
+function Get-AreaUtil {
+    param($Janela)
+
+    $area = [Windows.Forms.Screen]::FromHandle([Windows.Interop.WindowInteropHelper]::new($Janela).Handle).WorkingArea
+    $escala = [Windows.PresentationSource]::FromVisual($Janela).CompositionTarget.TransformFromDevice
+    [Windows.Rect]::new(
+        $escala.Transform([Windows.Point]::new($area.Left, $area.Top)),
+        $escala.Transform([Windows.Point]::new($area.Right, $area.Bottom)))
+}
+
+# Limita a janela a 80% da altura útil do monitor; acima disso, a lista rola.
+function Set-AlturaMaxima {
+    param($Janela)
+
+    if ($Janela.WindowState -ne 'Normal') { return }
+    $Janela.MaxHeight = [math]::Floor(0.8 * (Get-AreaUtil $Janela).Height)
+}
+
+# Sobe a janela se, ao crescer, ela passar do fim da área útil do monitor.
+function Move-ParaAreaUtil {
+    param($Janela)
+
+    if ($Janela.WindowState -ne 'Normal') { return }
+    $area = Get-AreaUtil $Janela
+    if ($Janela.Top + $Janela.ActualHeight -gt $area.Bottom) {
+        $Janela.Top = [math]::Max($area.Top, $area.Bottom - $Janela.ActualHeight)
+    }
+}
+
 # Mostra a janela e só retorna quando ela é fechada.
 function Show-Interface {
     $janela = [Windows.Markup.XamlReader]::Parse(@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Monitor de Provisionamento" SizeToContent="Width" Height="460"
-        MinWidth="360" MinHeight="180" WindowStartupLocation="CenterScreen">
-  <DockPanel Margin="14">
-    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10" LastChildFill="False">
+        Title="Monitor de Provisionamento" SizeToContent="WidthAndHeight" MinWidth="360"
+        ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen">
+  <DockPanel Margin="0,14">
+    <DockPanel DockPanel.Dock="Top" Margin="28,0,14,10" LastChildFill="False">
       <Button x:Name="Adicionar" DockPanel.Dock="Left" Content="+" Width="30" Height="28"
               FontSize="16" FontWeight="Bold" ToolTip="Adicionar máquina"
               AutomationProperties.Name="Adicionar máquina"/>
       <Button x:Name="Limpar" DockPanel.Dock="Left" Content="Limpar concluídos"
               Height="28" Margin="8,0,0,0" Padding="10,0" ToolTip="Remover todas as máquinas concluídas, exceto a atual"/>
     </DockPanel>
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-      <StackPanel x:Name="Painel"/>
+    <!-- A direção invertida põe a barra à esquerda. Ela ocupa a margem de 28, e
+         por isso as linhas não se deslocam quando ela aparece. Nesta área,
+         HorizontalAlignment="Left" encosta as linhas na direita. -->
+    <ScrollViewer x:Name="Rolagem" VerticalScrollBarVisibility="Auto" FlowDirection="RightToLeft"
+                  Width="286" HorizontalAlignment="Left">
+      <StackPanel x:Name="Painel" FlowDirection="LeftToRight" Width="258" HorizontalAlignment="Left"/>
     </ScrollViewer>
   </DockPanel>
 </Window>
@@ -479,11 +514,28 @@ function Show-Interface {
         if ($nome) {
             Add-Maquina $nome
             Update-Tela $tela
+            $janela.FindName('Rolagem').ScrollToEnd()    # mostra a linha nova
         }
     })
     $tela.Limpar.Add_Click({
         LimpaConcluidos
         Update-Tela $tela
+    })
+
+    # Limite inicial, pelo monitor principal: sem ele, uma lista longa seria
+    # centralizada pela altura total e abriria com o título fora da tela
+    $janela.MaxHeight = [math]::Floor(0.8 * [Windows.SystemParameters]::WorkArea.Height)
+
+    # A altura acompanha a lista. O limite depende do monitor em que a janela está.
+    # Os eventos são ligados só aqui porque o LocationChanged ocorre também antes
+    # de a janela existir, quando ainda não há monitor para consultar.
+    $janela.Add_SourceInitialized({
+        Set-AlturaMaxima $janela
+        $janela.Add_LocationChanged({ Set-AlturaMaxima $janela })
+        $janela.Add_SizeChanged({
+            param($origem, $evento)
+            if ($evento.NewSize.Height -gt $evento.PreviousSize.Height) { Move-ParaAreaUtil $janela }
+        })
     })
 
     $relogio = [Windows.Threading.DispatcherTimer]::new()
@@ -505,7 +557,7 @@ function Invoke-Monitor {
 
     $script:Fonte = $Fonte
     try {
-        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
         foreach ($nome in @($env:COMPUTERNAME) + $Nomes) { Add-Maquina $nome }
         Show-Interface
         return 0

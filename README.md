@@ -29,6 +29,8 @@ Cada linha mostra o hostname e um retângulo cuja cor vai do vermelho (primeiro 
 - **− (vermelho):** remove a máquina da linha. O computador atual não pode ser removido.
 - **Limpar concluídos:** remove todas as máquinas concluídas, exceto o computador atual. Só aparece quando há outras máquinas na lista.
 
+A altura da janela acompanha a quantidade de máquinas, até 80% da altura útil da tela. Acima disso, aparece uma barra de rolagem à esquerda. A janela não pode ser redimensionada com o mouse.
+
 Se houver console, cada mudança de estado também é escrita nele, com o hostname e a hora. Fechar a janela encerra o programa.
 
 O `-Sync` só funciona em máquinas inscritas em um MDM, como o Intune. O caminho de sucesso ainda não foi testado em uma máquina inscrita.
