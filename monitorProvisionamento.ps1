@@ -58,26 +58,34 @@ $IntervaloConsultaSegundos = 2
 # A fonte informa os estados do onboarding de cada máquina. O resto do
 # programa só a conhece por esta configuração: o programa principal escolhe
 # uma fonte pelo nome e a entrega ao monitoramento (Get-FonteOnboarding).
+#
+# Toda a comunicação com a fonte é por texto: as funções recebem e devolvem
+# só strings, e o monitoramento converte para texto tudo o que recebe dela. O
+# que a fonte precisar guardar entre as chamadas (no Demo, a thread do
+# simulador de cada máquina) fica dentro dela, identificado pelo texto da
+# conexão.
+#
 # Cada fonte é uma tabela com:
 #   Estados    enumera os nomes dos estados, em ordem. O último encerra a
 #              parte da fonte; depois dele vêm os estados por tempo
 #              ($EstadosPorTempo). Executado uma vez, ao escolher a fonte.
-#   Iniciar    recebe o hostname, começa a acompanhá-lo e devolve uma
-#              "conexão", de formato livre, usada pelas outras duas funções
-#   Consultar  recebe a conexão e devolve o nome do estado atual, um dos de
-#              Estados. Deve ser rápida: roda na thread da janela. Gera uma
-#              exceção em caso de falha.
-#   Encerrar   recebe a conexão e libera os recursos dela. Não é chamada se
-#              a conexão for $null.
+#   Iniciar    recebe o hostname, começa a acompanhá-lo e devolve o texto da
+#              "conexão", que identifica esse acompanhamento nas outras duas
+#              funções. Pode ser o próprio hostname.
+#   Consultar  recebe o texto da conexão e devolve o nome do estado atual, um
+#              dos de Estados. Deve ser rápida: roda na thread da janela. Gera
+#              uma exceção em caso de falha.
+#   Encerrar   recebe o texto da conexão e libera o que a fonte guardou para
+#              ela. Não é chamada se a conexão for vazia.
 $FontesOnboarding = @{
     # Demonstração: o simulador (seção "Fonte de demonstração"). Percorre os
     # estados do onboarding híbrido no Microsoft 365, do AD ao Defender,
     # avançando sozinho, em tempo aleatório.
     Demo     = @{
         Estados   = { 'Active Directory OK'; 'Entra ID OK'; 'Intune OK'; 'Defender OK' }
-        Iniciar   = { param($Nome) Start-Simulador }
-        Consultar = { param($Conexao) Get-EstadoOnboarding $Conexao }
-        Encerrar  = { param($Conexao) Stop-Simulador $Conexao }
+        Iniciar   = { param($Nome) Start-FonteDemo $Nome }
+        Consultar = { param($Conexao) Get-EstadoFonteDemo $Conexao }
+        Encerrar  = { param($Conexao) Stop-FonteDemo $Conexao }
     }
     # Produção: o onboarding real, ainda não implementado (seção "Fonte de
     # produção")
@@ -265,11 +273,46 @@ function Stop-Simulador {
     $Simulador.Runspace.Dispose()
 }
 
+# Simuladores em andamento, cada um identificado pelo texto da sua conexão.
+# Só a fonte de demonstração os conhece: o resto do programa recebe e passa
+# apenas esse texto (ver a configuração no início do script).
+$script:Simuladores = @{}
+
+# Começa a simular o onboarding de uma máquina. Devolve o texto da conexão:
+# o próprio hostname.
+function Start-FonteDemo {
+    param([string]$Nome)
+
+    if ($script:Simuladores.ContainsKey($Nome)) { Stop-FonteDemo $Nome }
+    $script:Simuladores[$Nome] = Start-Simulador
+    $Nome
+}
+
+# Devolve o nome do estado atual da simulação identificada pela conexão.
+function Get-EstadoFonteDemo {
+    param([string]$Conexao)
+
+    $simulador = $script:Simuladores[$Conexao]
+    if (-not $simulador) { throw "Simulação desconhecida: '$Conexao'." }
+    [string](Get-EstadoOnboarding $simulador)
+}
+
+# Encerra a simulação identificada pela conexão e libera a thread dela.
+function Stop-FonteDemo {
+    param([string]$Conexao)
+
+    $simulador = $script:Simuladores[$Conexao]
+    if (-not $simulador) { return }
+    $script:Simuladores.Remove($Conexao)
+    Stop-Simulador $simulador
+}
+
 # ----- Fonte de produção (Producao): o onboarding real, a implementar -----
 #
 # Mesmo formato da fonte de demonstração (ver a configuração no início do
-# script). Enquanto não for implementada, informa só dois estados provisórios
-# e fica sempre no primeiro.
+# script): todas as funções recebem e devolvem só texto. Enquanto não for
+# implementada, informa só dois estados provisórios e fica sempre no
+# primeiro.
 
 # Devolve, em ordem, os nomes dos estados do onboarding real.
 function Get-EstadosFonteProducao {
@@ -285,29 +328,33 @@ function Get-EstadosFonteProducao {
     'Ainda não implementado'
 }
 
-# Começa a acompanhar o onboarding de uma máquina e devolve a "conexão".
+# Começa a acompanhar o onboarding de uma máquina e devolve o texto da
+# "conexão".
 function Start-FonteProducao {
     param([string]$Nome)
 
     # A implementar: preparar o que a consulta precisa para a máquina $Nome e
-    # devolver isso como "conexão" (por exemplo, uma tabela com o hostname e
-    # uma sessão aberta). Ideias:
-    #   - a própria máquina (o agente): nada a abrir; a conexão pode ser só o
-    #     hostname.
+    # devolver um texto que identifique esse acompanhamento; o mais simples é
+    # o próprio hostname. Se for preciso guardar objetos entre as consultas
+    # (uma sessão remota, um resultado em cache), guarde-os numa tabela do
+    # script indexada por esse texto, como a fonte de demonstração faz com
+    # os simuladores ($script:Simuladores). Ideias:
+    #   - a própria máquina (o agente): nada a abrir; devolver o hostname.
     #   - outra máquina (o monitor): abrir uma sessão remota, como
     #     New-CimSession ou New-PSSession, ou preparar consultas ao AD, ao
     #     Entra ID ou ao Intune (Microsoft Graph).
     # Não deve demorar: roda na thread da janela. Uma falha deve gerar uma
     # exceção; a máquina fica marcada com falha.
-    # Sem retorno, a conexão é $null e Stop-FonteProducao não é chamada.
+    # Sem retorno, a conexão fica vazia e Stop-FonteProducao não é chamada.
 }
 
 # Devolve o nome do estado atual do onboarding.
 function Get-EstadoFonteProducao {
-    param($Conexao)
+    param([string]$Conexao)
 
     # A implementar: verificar, do último estado para o primeiro, qual já foi
-    # alcançado e devolver o nome dele, um dos de Get-EstadosFonteProducao.
+    # alcançado e devolver o nome dele, exatamente como em
+    # Get-EstadosFonteProducao (inclusive maiúsculas e minúsculas).
     # Verificações possíveis, na própria máquina:
     #   - Active Directory: (Get-CimInstance Win32_ComputerSystem).PartOfDomain
     #   - Entra ID: "AzureAdJoined : YES" na saída de dsregcmd /status
@@ -324,12 +371,13 @@ function Get-EstadoFonteProducao {
 
 # Libera os recursos da conexão.
 function Stop-FonteProducao {
-    param($Conexao)
+    param([string]$Conexao)
 
-    # A implementar: liberar o que Start-FonteProducao abriu (sessões remotas,
-    # threads, arquivos temporários). Chamada quando a máquina chega ao último
-    # estado da fonte, é removida ou falha, e ao fechar o programa. Não é
-    # chamada se a conexão for $null.
+    # A implementar: liberar o que Start-FonteProducao guardou para esta
+    # conexão (sessões remotas, threads, arquivos temporários) e retirá-lo da
+    # tabela do script. Chamada quando a máquina chega ao último estado da
+    # fonte, é removida ou falha, e ao fechar o programa. Não é chamada se a
+    # conexão for vazia.
 }
 
 # ----- Escolha da fonte -----
@@ -342,7 +390,7 @@ function Get-FonteOnboarding {
     $configuracao = $FontesOnboarding[$Nome]
     if (-not $configuracao) { throw "Fonte de informações do onboarding desconhecida: '$Nome'." }
 
-    $estados = @(& $configuracao.Estados)
+    $estados = [string[]]@(& $configuracao.Estados)
     if ($estados.Count -eq 0) { throw "A fonte '$Nome' não informou nenhum estado." }
 
     @{
@@ -420,7 +468,7 @@ function Add-Maquina {
         Posicao  = -1         # posição do estado na lista da fonte; -1 = desconhecido
         Total    = @(Get-EstadosPossiveis).Count
         Situacao = 'Ativa'    # Ativa, Concluida ou Falha
-        Conexao  = $null
+        Conexao  = $null      # texto devolvido por Iniciar; vazio = sem conexão
         Fase     = 'Fonte'    # Fonte ou Tempo (ver Estados por tempo)
         Horarios = $null
     }
@@ -428,7 +476,7 @@ function Add-Maquina {
     Save-ListaMaquinas
     if (Resume-FasePorTempo $maquina) { return }
 
-    try { $maquina.Conexao = & $script:Fonte.Iniciar $Nome }
+    try { $maquina.Conexao = [string](& $script:Fonte.Iniciar $Nome) }
     catch {
         Set-Falha $maquina $_.Exception.Message
         return
@@ -440,9 +488,9 @@ function Add-Maquina {
 function Stop-Monitoramento {
     param($Maquina)
 
-    if ($null -eq $Maquina.Conexao) { return }
+    if (-not $Maquina.Conexao) { return }
 
-    try { & $script:Fonte.Encerrar $Maquina.Conexao }
+    try { & $script:Fonte.Encerrar ([string]$Maquina.Conexao) }
     catch { Write-Mensagem "$($Maquina.Nome): falha ao encerrar: $($_.Exception.Message)" }
     $Maquina.Conexao = $null
 }
@@ -639,7 +687,7 @@ function Update-Maquina {
         return
     }
 
-    try { $estado = & $script:Fonte.Consultar $Maquina.Conexao }
+    try { $estado = [string](& $script:Fonte.Consultar ([string]$Maquina.Conexao)) }
     catch {
         Set-Falha $Maquina $_.Exception.Message
         return
