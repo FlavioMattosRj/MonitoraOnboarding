@@ -2,7 +2,8 @@
 .SYNOPSIS
     Monitora o provisionamento (onboarding) da máquina em que é executado.
 .DESCRIPTION
-    Requer o Windows PowerShell 5.1. Sem parâmetros, mostra a ajuda.
+    Requer o Windows PowerShell 5.1. Sem parâmetros, abre a janela do monitor com
+    um onboarding simulado, como -Demo.
 
     Códigos de saída:
       0  sucesso
@@ -14,24 +15,37 @@
     Pede a sincronização com Empresa/Escola (MDM) e aguarda o término.
 .PARAMETER Demo
     Abre a janela do monitor com um onboarding simulado. Não consulta nem
-    altera a máquina e tem precedência sobre -Sync.
+    altera a máquina e tem precedência sobre -Sync. É o comportamento padrão.
 .PARAMETER Maquinas
-    Outros hostnames a simular com -Demo, separados por vírgula. O computador
-    atual é sempre o primeiro da lista.
+    Outros hostnames a simular, separados por vírgula. O computador atual é
+    sempre o primeiro da lista.
+
+    A lista de máquinas da janela é salva em
+    %LOCALAPPDATA%\MonitorProvisionamento\maquinas.txt e restaurada na próxima
+    execução. Para recomeçar só com o computador atual, apague esse arquivo.
+.PARAMETER Ajuda
+    Mostra as opções do script. Também aceita -Help.
+.EXAMPLE
+    .\monitorProvisionamento.ps1
+.EXAMPLE
+    .\monitorProvisionamento.ps1 -Maquinas PC-01,PC-02
 .EXAMPLE
     .\monitorProvisionamento.ps1 -Sync
-.EXAMPLE
-    .\monitorProvisionamento.ps1 -Demo
-.EXAMPLE
-    .\monitorProvisionamento.ps1 -Demo -Maquinas PC-01,PC-02
 #>
 
 # Sem [CmdletBinding()] de propósito: assim um parâmetro desconhecido chega em
 # $args e o script responde com a ajuda, em vez de um erro do PowerShell.
+#
+# $ValorSolto recebe um valor passado sem nome de parâmetro. Sem ele, o
+# PowerShell o atribuiria a -Maquinas: ".\script ajuda" incluiria uma máquina
+# chamada AJUDA. Por vir antes de -Maquinas, é sempre ele que recebe o valor.
 param(
+    [string]$ValorSolto,
     [switch]$Sync,
     [switch]$Demo,
-    [string[]]$Maquinas
+    [string[]]$Maquinas,
+    [Alias('Help')]
+    [switch]$Ajuda
 )
 
 $TempoLimiteSyncSegundos = 120
@@ -40,6 +54,11 @@ $IntervaloConsultaSegundos = 2
 # Máquinas acompanhadas e a fonte que informa os estados (ver Monitoramento)
 $script:Monitoradas = @()
 $script:Fonte = $null
+
+# Lista salva entre execuções, um hostname por linha. Fica desligada se o
+# arquivo existir mas não puder ser lido, para não sobrescrevê-lo.
+$ArquivoMaquinas = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'MonitorProvisionamento\maquinas.txt' }
+$script:SalvarLista = [bool]$ArquivoMaquinas
 
 # Única saída de mensagens do script. Sem console, escrever na tela pode gerar
 # exceção; nesse caso a mensagem é descartada e a execução continua.
@@ -56,12 +75,13 @@ function Show-Ajuda {
     Write-Mensagem '  .\monitorProvisionamento.ps1 [opções]'
     Write-Mensagem
     Write-Mensagem 'Opções (maiúsculas e minúsculas são equivalentes):'
-    Write-Mensagem '  -Sync    Pede a sincronização com Empresa/Escola (MDM).'
-    Write-Mensagem '  -Demo    Abre a janela do monitor com um onboarding simulado.'
+    Write-Mensagem '  -Demo    Abre a janela do monitor com um onboarding simulado (padrão).'
     Write-Mensagem '  -Maquinas PC-01,PC-02'
-    Write-Mensagem '           Com -Demo, já começa também com estas máquinas.'
+    Write-Mensagem '           Já começa também com estas máquinas.'
+    Write-Mensagem '  -Sync    Pede a sincronização com Empresa/Escola (MDM).'
+    Write-Mensagem '  -Ajuda   Mostra esta ajuda. Também aceita -Help.'
     Write-Mensagem
-    Write-Mensagem 'Sem opções, mostra esta ajuda.'
+    Write-Mensagem 'Sem opções, abre a janela do monitor, como -Demo.'
 }
 
 # Pede a sincronização MDM e devolve o código de saída do script.
@@ -120,14 +140,10 @@ function Invoke-Sincronizacao {
 # no Microsoft 365 (ingresso híbrido), do AD até a sincronização com o Intune.
 function Get-EstadosOnboarding {
     @(
-        'Ingressado no Active Directory'
-        'Políticas de grupo (GPO) aplicadas'
-        'Sincronizado com o Entra ID (registro pendente)'
-        'Ingresso híbrido no Entra ID concluído'
-        'Usuário autenticado no Entra ID'
-        'Inscrito no Intune'
-        'Sincronização com o Intune em andamento'
-        'Sincronizado com o Intune'
+        'Active Directory OK'
+        'Entra ID OK'
+        'Intune OK'
+        'Defender OK'
     )
 }
 
@@ -223,6 +239,38 @@ function Test-NomeMaquina {
     return ''
 }
 
+# Devolve os hostnames salvos na execução anterior; nada, se não houver arquivo.
+function Read-ListaMaquinas {
+    if (-not $ArquivoMaquinas -or -not (Test-Path -LiteralPath $ArquivoMaquinas -PathType Leaf)) { return }
+
+    try {
+        [IO.File]::ReadAllLines($ArquivoMaquinas) | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+    }
+    catch {
+        $script:SalvarLista = $false
+        Write-Mensagem "Não foi possível ler a lista salva em $ArquivoMaquinas`: $($_.Exception.Message)"
+        Write-Mensagem 'As alterações desta execução não serão salvas.'
+    }
+}
+
+# Grava a lista atual de máquinas. Chamada a cada inclusão ou remoção.
+function Save-ListaMaquinas {
+    if (-not $script:SalvarLista) { return }
+
+    try {
+        [void][IO.Directory]::CreateDirectory((Split-Path $ArquivoMaquinas))
+        # Grava em um arquivo temporário e troca: uma falha no meio não corrompe a lista.
+        # [NullString]::Value, e não $null, que o PowerShell passaria como texto vazio.
+        $temporario = "$ArquivoMaquinas.tmp"
+        [IO.File]::WriteAllLines($temporario, [string[]]@($script:Monitoradas.Nome))
+        if (Test-Path -LiteralPath $ArquivoMaquinas) { [IO.File]::Replace($temporario, $ArquivoMaquinas, [NullString]::Value) }
+        else { [IO.File]::Move($temporario, $ArquivoMaquinas) }
+    }
+    catch {
+        Write-Mensagem "Não foi possível salvar a lista de máquinas em $ArquivoMaquinas`: $($_.Exception.Message)"
+    }
+}
+
 # Inclui um hostname e começa a acompanhá-lo. Pode ser chamada a qualquer momento.
 function Add-Maquina {
     param([string]$Nome)
@@ -244,6 +292,7 @@ function Add-Maquina {
         Conexao  = $null
     }
     $script:Monitoradas += $maquina
+    Save-ListaMaquinas
 
     try { $maquina.Conexao = & $script:Fonte.Iniciar $Nome }
     catch {
@@ -271,12 +320,14 @@ function Remove-Maquina {
     foreach ($maquina in @($script:Monitoradas | Where-Object { $_.Nome -eq $Nome -and -not $_.Atual })) {
         Stop-Monitoramento $maquina
         $script:Monitoradas = @($script:Monitoradas | Where-Object Nome -ne $maquina.Nome)
+        Save-ListaMaquinas
     }
 }
 
 # Remove as máquinas que chegaram ao último estado, exceto o computador atual.
 function LimpaConcluidos {
     $script:Monitoradas = @($script:Monitoradas | Where-Object { $_.Situacao -ne 'Concluida' -or $_.Atual })
+    Save-ListaMaquinas
 }
 
 function Write-Evento {
@@ -316,6 +367,11 @@ function Update-Maquina {
     }
 }
 
+# Textos de todos os estados possíveis, em ordem.
+function Get-EstadosPossiveis {
+    $script:Fonte.Estados
+}
+
 function Update-Monitoramento {
     foreach ($maquina in @($script:Monitoradas | Where-Object Situacao -eq 'Ativa')) {
         Update-Maquina $maquina
@@ -340,7 +396,7 @@ function Get-CorProgresso {
 
 # Cria a linha de uma máquina: botão de remover, hostname e retângulo de estado.
 function New-LinhaMaquina {
-    param($Maquina)
+    param($Maquina, [double]$LarguraEstado)
 
     $raiz = [Windows.Markup.XamlReader]::Parse(@'
 <StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -351,14 +407,15 @@ function New-LinhaMaquina {
           FontWeight="Bold" Content="&#x2212;"/>
   <TextBlock x:Name="Nome" Width="82" FontFamily="Consolas" FontSize="14"
              VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-  <Border x:Name="Cor" Width="140" Height="24" Margin="8,0,0,0">
-    <TextBlock x:Name="Marca" FontWeight="Bold" Foreground="Black"
+  <Border x:Name="Cor" Height="24" Margin="8,0,0,0">
+    <TextBlock x:Name="Marca" Foreground="Black" Margin="6,0" TextTrimming="CharacterEllipsis"
                HorizontalAlignment="Center" VerticalAlignment="Center"/>
   </Border>
 </StackPanel>
 '@)
 
     $linha = @{ Raiz = $raiz; Cor = $raiz.FindName('Cor'); Marca = $raiz.FindName('Marca') }
+    $linha.Cor.Width = $LarguraEstado
 
     $nome = $raiz.FindName('Nome')
     $nome.Text = $Maquina.Nome
@@ -381,6 +438,19 @@ function New-LinhaMaquina {
     $linha
 }
 
+# Largura do retângulo para caber, em negrito, o nome de qualquer estado.
+function Get-LarguraEstado {
+    $maior = 0
+    foreach ($estado in Get-EstadosPossiveis) {
+        $texto = [Windows.Controls.TextBlock]::new()
+        $texto.Text = $estado
+        $texto.FontWeight = 'Bold'
+        $texto.Measure([Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity))
+        $maior = [math]::Max($maior, $texto.DesiredSize.Width)
+    }
+    [math]::Max(140, [math]::Ceiling($maior) + 16)    # 16: margem interna de 6 + folga
+}
+
 # Iguala a janela à lista de máquinas monitoradas.
 function Update-Tela {
     param($Tela)
@@ -393,7 +463,7 @@ function Update-Tela {
 
     foreach ($maquina in $script:Monitoradas) {
         if (-not $Tela.Linhas.ContainsKey($maquina.Nome)) {
-            $Tela.Linhas[$maquina.Nome] = New-LinhaMaquina $maquina
+            $Tela.Linhas[$maquina.Nome] = New-LinhaMaquina $maquina $Tela.LarguraEstado
             [void]$Tela.Painel.Children.Add($Tela.Linhas[$maquina.Nome].Raiz)
         }
 
@@ -401,7 +471,10 @@ function Update-Tela {
         $falhou = $maquina.Situacao -eq 'Falha'
         $linha.Cor.Background = if ($falhou) { '#BFBFBF' } else { Get-CorProgresso $maquina.Posicao $maquina.Total }
         $linha.Cor.ToolTip = $maquina.Estado
-        $linha.Marca.Text = switch ($maquina.Situacao) { 'Concluida' { 'OK' } 'Falha' { 'Falha' } default { '' } }
+        # Texto longo demais, como o motivo de uma falha, termina em "..."; o
+        # texto completo fica na dica do retângulo
+        $linha.Marca.Text = $maquina.Estado
+        $linha.Marca.FontWeight = if ($maquina.Situacao -eq 'Concluida') { 'Bold' } else { 'Normal' }
         [Windows.Automation.AutomationProperties]::SetName($linha.Marca, "$($maquina.Nome): $($maquina.Estado)")
     }
 
@@ -483,20 +556,56 @@ function Show-Interface {
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Monitor de Provisionamento" SizeToContent="WidthAndHeight" MinWidth="360"
         ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen">
-  <DockPanel Margin="0,14">
-    <DockPanel DockPanel.Dock="Top" Margin="28,0,14,10" LastChildFill="False">
-      <Button x:Name="Adicionar" DockPanel.Dock="Left" Content="+" Width="30" Height="28"
-              FontSize="16" FontWeight="Bold" ToolTip="Adicionar máquina"
-              AutomationProperties.Name="Adicionar máquina"/>
-      <Button x:Name="Limpar" DockPanel.Dock="Left" Content="Limpar concluídos"
-              Height="28" Margin="8,0,0,0" Padding="10,0" ToolTip="Remover todas as máquinas concluídas, exceto a atual"/>
+  <Window.Resources>
+    <!-- Botões do topo: sem borda, fundo claro que escurece ao passar o mouse e ao clicar -->
+    <Style x:Key="BotaoTopo" TargetType="Button">
+      <Setter Property="Foreground" Value="#202020"/>
+      <Setter Property="Background" Value="#EEEEEE"/>
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Padding" Value="12,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Fundo" Background="{TemplateBinding Background}" CornerRadius="4"
+                    Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Fundo" Property="Background" Value="#E0E0E0"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Fundo" Property="Background" Value="#CFCFCF"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Foreground" Value="#8A8A8A"/>
+                <Setter Property="Cursor" Value="Arrow"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <!-- Centralizado e com 28 à direita, igual à margem da barra à esquerda: os
+       lados ficam iguais mesmo quando a largura mínima deixa espaço sobrando. -->
+  <DockPanel Margin="0,14,28,14" HorizontalAlignment="Center">
+    <DockPanel DockPanel.Dock="Top" Margin="28,0,0,10" LastChildFill="False">
+      <Button x:Name="Adicionar" DockPanel.Dock="Left" Style="{StaticResource BotaoTopo}"
+              Content="+" Width="30" Padding="0" FontSize="16" FontWeight="Bold"
+              ToolTip="Adicionar máquina" AutomationProperties.Name="Adicionar máquina"/>
+      <!-- À direita: termina na mesma linha que os retângulos de status -->
+      <Button x:Name="Limpar" DockPanel.Dock="Right" Style="{StaticResource BotaoTopo}"
+              Content="Limpar concluídos" ToolTip="Remover todas as máquinas concluídas, exceto a atual"/>
     </DockPanel>
     <!-- A direção invertida põe a barra à esquerda. Ela ocupa a margem de 28, e
          por isso as linhas não se deslocam quando ela aparece. Nesta área,
-         HorizontalAlignment="Left" encosta as linhas na direita. -->
+         HorizontalAlignment="Left" encosta as linhas na direita. As larguras
+         são definidas em Show-Interface. -->
     <ScrollViewer x:Name="Rolagem" VerticalScrollBarVisibility="Auto" FlowDirection="RightToLeft"
-                  Width="286" HorizontalAlignment="Left">
-      <StackPanel x:Name="Painel" FlowDirection="LeftToRight" Width="258" HorizontalAlignment="Left"/>
+                  HorizontalAlignment="Left">
+      <StackPanel x:Name="Painel" FlowDirection="LeftToRight" HorizontalAlignment="Left"/>
     </ScrollViewer>
   </DockPanel>
 </Window>
@@ -504,10 +613,16 @@ function Show-Interface {
 
     # Os eventos abaixo só ocorrem durante o ShowDialog, com $tela ainda em escopo
     $tela = @{
-        Painel = $janela.FindName('Painel')
-        Limpar = $janela.FindName('Limpar')
-        Linhas = @{}
+        Painel        = $janela.FindName('Painel')
+        Limpar        = $janela.FindName('Limpar')
+        Linhas        = @{}
+        LarguraEstado = Get-LarguraEstado
     }
+
+    # Linha: botão (20) + 8 + hostname (82) + 8 + retângulo. Mais 28 de margem
+    # reservada à barra de rolagem.
+    $tela.Painel.Width = 118 + $tela.LarguraEstado
+    $janela.FindName('Rolagem').Width = $tela.Painel.Width + 28
 
     $janela.FindName('Adicionar').Add_Click({
         $nome = Read-NomeMaquina $janela
@@ -558,7 +673,13 @@ function Invoke-Monitor {
     $script:Fonte = $Fonte
     try {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
-        foreach ($nome in @($env:COMPUTERNAME) + $Nomes) { Add-Maquina $nome }
+        # O computador atual vem sempre primeiro, depois a lista salva e por
+        # fim -Maquinas. Repetições, mesmo com outra caixa, entram uma vez só.
+        $incluidos = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($nome in @($env:COMPUTERNAME) + @(Read-ListaMaquinas) + @($Nomes)) {
+            $nome = "$nome".Trim()
+            if ($nome -and $incluidos.Add($nome)) { Add-Maquina $nome }
+        }
         Show-Interface
         return 0
     }
@@ -573,29 +694,31 @@ function Invoke-Monitor {
 }
 
 # Programa principal
-if ($args.Count -gt 0) {
-    Write-Mensagem "Parâmetro desconhecido: $($args -join ' ')"
+$desconhecidos = @($args)
+if ($PSBoundParameters.ContainsKey('ValorSolto')) { $desconhecidos = @($ValorSolto) + $desconhecidos }
+if ($desconhecidos.Count -gt 0) {
+    Write-Mensagem "Parâmetro desconhecido: $($desconhecidos -join ' ')"
     Write-Mensagem
     Show-Ajuda
     exit 2
 }
 
-if ($Maquinas -and -not $Demo) {
-    Write-Mensagem 'A opção -Maquinas só pode ser usada com -Demo.'
-    Write-Mensagem
+if ($Ajuda) {
     Show-Ajuda
-    exit 2
+    exit 0
 }
 
-if ($Demo) {
-    # Com "powershell.exe -File", PC-01,PC-02 chega como um único texto
-    $nomes = @(if ($Maquinas) { $Maquinas -split ',' })
-    exit (Invoke-Monitor -Fonte (New-FonteDemo) -Nomes $nomes)
-}
-
-if ($Sync) {
+if ($Sync -and -not $Demo) {
+    if ($Maquinas) {
+        Write-Mensagem 'A opção -Maquinas não pode ser usada com -Sync.'
+        Write-Mensagem
+        Show-Ajuda
+        exit 2
+    }
     exit (Invoke-Sincronizacao)
 }
 
-Show-Ajuda
-exit 0
+# Padrão, com ou sem -Demo: a janela com o onboarding simulado
+# Com "powershell.exe -File", PC-01,PC-02 chega como um único texto
+$nomes = @(if ($Maquinas) { $Maquinas -split ',' })
+exit (Invoke-Monitor -Fonte (New-FonteDemo) -Nomes $nomes)

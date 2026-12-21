@@ -12,24 +12,27 @@ Script em PowerShell 5 para monitorar o onboarding de máquinas em Microsoft 365
 
 | Opção | O que faz |
 |---|---|
-| *(nenhuma)* | Mostra a ajuda. |
+| *(nenhuma)* | Igual a `-Demo`. |
+| `-Ajuda` | Mostra as opções. Também aceita `-Help`. |
 | `-Sync` | Pede a sincronização com Empresa/Escola (MDM) e aguarda o término. |
 | `-Demo` | Abre a janela do monitor com um onboarding simulado do computador atual. Outras máquinas podem ser incluídas pelo botão **+**. Não consulta nem altera a máquina. |
-| `-Maquinas PC-01,PC-02` | Com `-Demo`, já começa também com estas máquinas. O computador atual é sempre o primeiro. |
+| `-Maquinas PC-01,PC-02` | Já começa também com estas máquinas. O computador atual é sempre o primeiro. |
 
 Maiúsculas e minúsculas são equivalentes. Se `-Demo` e `-Sync` forem usados juntos, só a simulação é executada.
 
 ### Janela do monitor
 
-Cada linha mostra o hostname e um retângulo cuja cor vai do vermelho (primeiro estado) ao verde (último). Passe o mouse sobre o retângulo para ver o estado.
+Cada linha mostra o hostname e um retângulo com o nome do estado atual. A cor vai do vermelho (primeiro estado) ao verde (último).
 
-- **OK:** a máquina chegou ao último estado e deixou de ser monitorada.
+- **Negrito:** a máquina chegou ao último estado e deixou de ser monitorada.
 - **Cinza:** falha ou estado desconhecido.
 - **+**: pede o nome de uma máquina (até 15 caracteres) e a inclui.
 - **− (vermelho):** remove a máquina da linha. O computador atual não pode ser removido.
-- **Limpar concluídos:** remove todas as máquinas concluídas, exceto o computador atual. Só aparece quando há outras máquinas na lista.
+- **Limpar concluídos** (à direita): remove todas as máquinas concluídas, exceto o computador atual. Só aparece quando há outras máquinas na lista.
 
 A altura da janela acompanha a quantidade de máquinas, até 80% da altura útil da tela. Acima disso, aparece uma barra de rolagem à esquerda. A janela não pode ser redimensionada com o mouse.
+
+A lista de máquinas é salva a cada alteração em `%LOCALAPPDATA%\MonitorProvisionamento\maquinas.txt` e restaurada quando o programa é aberto de novo, com o monitoramento recomeçando do primeiro estado. O computador atual entra sempre, e uma vez só. Para recomeçar só com ele, apague esse arquivo.
 
 Se houver console, cada mudança de estado também é escrita nele, com o hostname e a hora. Fechar a janela encerra o programa.
 
@@ -49,14 +52,10 @@ O `-Sync` só funciona em máquinas inscritas em um MDM, como o Intune. O caminh
 
 Cada máquina simulada tem uma thread própria, que percorre estes estados em ordem, mudando a cada 5 a 10 segundos:
 
-1. Ingressado no Active Directory
-2. Políticas de grupo (GPO) aplicadas
-3. Sincronizado com o Entra ID (registro pendente)
-4. Ingresso híbrido no Entra ID concluído
-5. Usuário autenticado no Entra ID
-6. Inscrito no Intune
-7. Sincronização com o Intune em andamento
-8. Sincronizado com o Intune
+1. Active Directory OK
+2. Entra ID OK
+3. Intune OK
+4. Defender OK
 
 ## Organização do código
 
@@ -68,7 +67,7 @@ Para o status real, basta criar outra fonte no mesmo formato, descrito nos comen
 
 ## Próximas etapas
 
-- **Status real:** consultar o onboarding da máquina local, identificada pelo hostname. Será o comportamento padrão.
+- **Status real:** consultar o onboarding de verdade, no lugar da simulação, que hoje é o comportamento padrão.
 
 ## Requisitos
 
