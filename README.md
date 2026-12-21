@@ -37,7 +37,7 @@ Cada linha mostra o hostname e um retângulo com o nome do estado atual. A cor v
 
 A altura da janela acompanha a quantidade de máquinas, até 80% da altura útil da tela. Acima disso, aparece uma barra de rolagem à esquerda. A janela não pode ser redimensionada com o mouse.
 
-A lista de máquinas é salva a cada alteração em `%LOCALAPPDATA%\MonitorProvisionamento\maquinas.txt` e restaurada quando o programa é aberto de novo, com o monitoramento recomeçando do primeiro estado. O computador atual entra sempre, e uma vez só. Para recomeçar só com ele, apague esse arquivo.
+A lista de máquinas é salva a cada alteração em `%LOCALAPPDATA%\MonitorProvisionamento\maquinas.txt` e restaurada quando o programa é aberto de novo, com o monitoramento recomeçando do primeiro estado, exceto para as máquinas que já estavam nos estados por tempo (ver [Estados do onboarding](#estados-do-onboarding)). O computador atual entra sempre, e uma vez só. Para recomeçar só com ele, apague esse arquivo.
 
 Se houver console, cada mudança de estado também é escrita nele, com o hostname e a hora. Fechar a janela encerra o programa.
 
@@ -72,21 +72,33 @@ Se houver console, cada mudança de estado também é escrita nele, com o hostna
 
 ### Comportamento até o fim do provisionamento
 
-- **Volta após reinicializar:** ao abrir, o agente se registra para abrir sozinho no logon do usuário atual (chave `Run` em `HKCU`, sem exigir administrador). Após um reboot, ele recomeça do primeiro estado.
-- **Encerramento:** fechar a janela no último estado remove esse registro. Fechada antes disso, ela volta no próximo logon.
+- **Volta após reinicializar:** ao abrir, o agente se registra para abrir sozinho no logon do usuário atual (chave `Run` em `HKCU`, sem exigir administrador). Após um reboot, ele recomeça do primeiro estado ou, se já estava nos estados por tempo, retoma no estado correspondente à hora atual.
+- **Encerramento:** fechar a janela no último estado remove esse registro. Fechada antes disso, ela volta no próximo logon. Os horários salvos ficam em `%LOCALAPPDATA%\AgenteProvisionamento\horarios.txt`.
 - **Sem bloqueio de tela:** a cada 60 segundos, enquanto a janela estiver aberta, o agente move o mouse 1 pixel para a esquerda e o devolve à posição original. O movimento conta como atividade para o Windows e adia o bloqueio por inatividade.
-- **Ação no Entra ID:** ao chegar ao estado definido em `$EstadoAcaoEntraID` (hoje, "Entra ID OK"), o agente chama `Invoke-AcaoEntraID`. Na versão final, ela executará o `gpupdate /force` e, em seguida, tentará a sincronização. Hoje, só registra no console o que fará.
+- **Ação no Entra ID:** ao chegar ao estado definido em `$EstadoAcaoEntraID` (hoje, "Entra ID OK"), o agente chama `Invoke-AcaoEntraID`. Ela executa o `gpupdate /force` e, quando ele termina, tenta a sincronização com Trabalho ou Escola. O andamento aparece só no console, se houver: o início de cada ação, a saída do `gpupdate` e o resultado da tentativa de sincronização. Se a sincronização der certo, a mensagem sugere revisar as configurações em **Configurações > Contas > Acessar trabalho ou escola**. As ações rodam em sequência e a janela continua respondendo, mas o estado só volta a ser consultado quando elas terminam. Se ele perguntar se pode fazer logoff ou reiniciar, a resposta é não.
 
 O registro de início automático aponta para o local atual do script. Se o arquivo for movido com o registro ativo, abra o agente pelo novo local para atualizar o caminho.
 
 ## Estados do onboarding
 
-No monitor, cada máquina simulada tem uma thread própria; no agente, há uma só, a da máquina atual. Ela percorre estes estados em ordem, mudando a cada 5 a 10 segundos:
+Os estados ficam em duas constantes no início de cada script: `$EstadosDaFonte`, informados pela fonte, e `$EstadosPorTempo`, alcançados pela passagem do tempo depois do último estado da fonte.
 
-1. Active Directory OK
-2. Entra ID OK
-3. Intune OK
-4. Defender OK
+| # | Estado | Origem |
+|---|---|---|
+| 1 | Active Directory OK | Fonte |
+| 2 | Entra ID OK | Fonte |
+| 3 | Intune OK | Fonte |
+| 4 | Defender OK | Fonte |
+| 5 | Aplicando Políticas | 15 segundos depois de "Defender OK" |
+| 6 | Equipamento OK | 20 segundos depois de "Aplicando Políticas" |
+
+Na simulação, cada máquina do monitor tem uma thread própria; no agente, há uma só, a da máquina atual. Ela percorre os estados da fonte em ordem, mudando a cada 15 a 30 segundos, e termina em "Defender OK".
+
+### Estados por tempo
+
+Ao chegar a "Defender OK", os horários dos dois estados seguintes são calculados e salvos, e a fonte deixa de ser consultada. Daí em diante, o estado depende só do relógio. Depois de um reboot, de uma hibernação ou de o programa ficar fechado, a máquina retoma direto no estado correspondente à hora atual, e a retomada é escrita no console.
+
+Os horários ficam em `horarios.txt`, na pasta de cada script em `%LOCALAPPDATA%` (`MonitorProvisionamento` ou `AgenteProvisionamento`), em UTC. O registro de uma máquina é apagado quando ela é removida do monitor ou quando a janela é fechada com ela no último estado.
 
 ## Organização do código
 
@@ -99,7 +111,6 @@ Para o status real, basta criar outra fonte no mesmo formato, descrito nos comen
 ## Próximas etapas
 
 - **Status real:** consultar o onboarding de verdade, no lugar da simulação, que hoje é o comportamento padrão.
-- **Ação no Entra ID do agente:** executar de fato o `gpupdate /force` e a sincronização, em segundo plano, para a janela não travar enquanto o `gpupdate` roda.
 
 ## Requisitos
 

@@ -45,6 +45,26 @@ param(
 $TempoLimiteSyncSegundos = 120
 $IntervaloConsultaSegundos = 2
 
+# ----- Estados do onboarding -----
+
+# Estados informados pela fonte, em ordem (no -Demo, pelo simulador).
+$EstadosDaFonte = @(
+    'Active Directory OK'
+    'Entra ID OK'
+    'Intune OK'
+    'Defender OK'
+)
+
+# Estados alcançados só pela passagem do tempo, depois do último estado da
+# fonte, nesta ordem. Segundos: espera a partir da chegada ao estado anterior;
+# com 15 e 20, "Equipamento OK" vem 35 segundos depois de "Defender OK".
+# Os horários são salvos e sobrevivem a reboot e hibernação (ver "Estados por
+# tempo", mais abaixo).
+$EstadosPorTempo = @(
+    @{ Nome = 'Aplicando Políticas'; Segundos = 15 }
+    @{ Nome = 'Equipamento OK';      Segundos = 20 }
+)
+
 # Estado em que o agente reaplica as políticas e sincroniza (Invoke-AcaoEntraID)
 $EstadoAcaoEntraID = 'Entra ID OK'
 
@@ -59,11 +79,26 @@ $NomeInicioAutomatico = 'AgenteProvisionamento'
 $script:Maquina = $null
 $script:Fonte = $null
 
+# Horários das transições por tempo, salvos na área local do usuário. Fica
+# desligado se o arquivo existir mas não puder ser lido, para não sobrescrevê-lo.
+$ArquivoHorarios = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'AgenteProvisionamento\horarios.txt' }
+$script:SalvarHorarios = [bool]$ArquivoHorarios
+
+# Gancho que a interface define durante as ações do agente (Invoke-AcaoEntraID):
+# chamado durante as esperas, para a janela continuar respondendo.
+$script:AoAguardar = $null
+$script:EmAcao = $false
+
+# Última mensagem escrita, usada para explicar uma sincronização sem sucesso
+$script:UltimaMensagem = ''
+$script:HorariosSalvos = $null
+
 # Única saída de mensagens do script. Sem console, escrever na tela pode gerar
 # exceção; nesse caso a mensagem é descartada e a execução continua.
 function Write-Mensagem {
     param([string]$Texto = '')
 
+    if ($Texto) { $script:UltimaMensagem = $Texto }
     try { Write-Host $Texto -ErrorAction Stop } catch { }
 }
 
@@ -113,7 +148,7 @@ function Invoke-Sincronizacao {
                 Write-Mensagem "A sincronização não terminou em $TempoLimiteSyncSegundos segundos (estado: $($sessao.State))."
                 return 1
             }
-            Start-Sleep -Milliseconds 500
+            Wait-Intervalo 500
         }
 
         if ($sessao.ExtendedError) {
@@ -190,16 +225,11 @@ function Invoke-MovimentoMouse {
 # Devolve, em ordem, os estados do onboarding de um computador novo
 # no Microsoft 365 (ingresso híbrido), do AD até a sincronização com o Intune.
 function Get-EstadosOnboarding {
-    @(
-        'Active Directory OK'
-        'Entra ID OK'
-        'Intune OK'
-        'Defender OK'
-    )
+    $EstadosDaFonte
 }
 
 # Inicia o simulador em uma thread isolada (runspace). Ela avança um estado a
-# cada 5 a 10 segundos, em tempo aleatório, e para no último.
+# cada 15 a 30 segundos, em tempo aleatório, e para no último.
 function Start-Simulador {
     $estados = Get-EstadosOnboarding
     $dados = [hashtable]::Synchronized(@{
@@ -223,7 +253,7 @@ function Start-Simulador {
     $ps.Runspace = $runspace
     [void]$ps.AddScript({
         for ($i = 1; $i -lt $dados.Estados.Count; $i++) {
-            Start-Sleep -Milliseconds (Get-Random -Minimum 5000 -Maximum 10001)
+            Start-Sleep -Milliseconds (Get-Random -Minimum 15000 -Maximum 30001)
             $dados.Estado = $dados.Estados[$i]
         }
     })
@@ -304,21 +334,239 @@ function Set-Falha {
     Stop-Monitoramento $Maquina
 }
 
-# Chamada uma vez, ao chegar ao estado $EstadoAcaoEntraID. Na versão final,
-# reaplicará as políticas de grupo (gpupdate /force) e, a seguir, tentará a
-# sincronização (Invoke-Sincronizacao). Por enquanto, só registra o que fará.
-# Ela roda na thread da janela: como o gpupdate pode levar minutos, a versão
-# final deverá executá-lo em segundo plano, para a janela não travar.
+
+# Espera o tempo dado. Com a janela aberta, ela continua respondendo.
+function Wait-Intervalo {
+    param([int]$Milissegundos)
+
+    $relogio = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($script:AoAguardar) { & $script:AoAguardar }
+        Start-Sleep -Milliseconds 50
+    } while ($relogio.ElapsedMilliseconds -lt $Milissegundos)
+}
+
+# Executa o gpupdate /force e só retorna quando ele termina. A saída dele vai
+# para o console. Devolve $true se ele terminou sem erro.
+function Invoke-Gpupdate {
+    param($Maquina)
+
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:windir 'System32\gpupdate.exe'), '/force')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    # O gpupdate escreve na página de código do console (OEM), não em UTF-8
+    $oem = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+    $info.StandardOutputEncoding = $oem
+    $info.StandardErrorEncoding = $oem
+
+    try {
+        $processo = [Diagnostics.Process]::Start($info)
+        # Se alguma política exigir logoff ou reinicialização, o gpupdate
+        # pergunta se pode fazê-lo; a resposta é não, para não travar à espera
+        $processo.StandardInput.WriteLine('N')
+        $processo.StandardInput.WriteLine('N')
+        $processo.StandardInput.Close()
+        $saida = $processo.StandardOutput.ReadToEndAsync()
+        $erros = $processo.StandardError.ReadToEndAsync()
+        while (-not $processo.HasExited) { Wait-Intervalo 200 }
+        $processo.WaitForExit()
+
+        foreach ($linha in ($saida.Result + "`n" + $erros.Result) -split '\r?\n') {
+            if ($linha.Trim()) { Write-Evento $Maquina "gpupdate: $($linha.Trim())" }
+        }
+        if ($processo.ExitCode -ne 0) { Write-Evento $Maquina "O gpupdate terminou com o código $($processo.ExitCode)." }
+        return $processo.ExitCode -eq 0
+    }
+    catch {
+        Write-Evento $Maquina "Falha ao executar o gpupdate: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# Chamada uma vez, ao chegar ao estado $EstadoAcaoEntraID: reaplica as
+# políticas de grupo e, a seguir, tenta a sincronização com Trabalho ou Escola.
+# As duas ações rodam em sequência, na thread da janela, e o andamento vai
+# só para o console. A janela continua respondendo, mas o estado só volta a
+# ser consultado no fim.
 function Invoke-AcaoEntraID {
     param($Maquina)
 
-    Write-Evento $Maquina 'gpupdate /force: ainda não executado nesta versão'
-    Write-Evento $Maquina 'Sincronização: ainda não executada nesta versão'
+    $script:EmAcao = $true
+    try {
+        Write-Evento $Maquina 'Aplicando as políticas de grupo (gpupdate /force)...'
+        [void](Invoke-Gpupdate $Maquina)
+
+        Write-Evento $Maquina 'Tentando sincronizar com Trabalho ou Escola...'
+        $script:UltimaMensagem = ''
+        if ((Invoke-Sincronizacao) -eq 0) {
+            Write-Evento $Maquina 'Sincronização bem-sucedida. Revise as configurações em Configurações > Contas > Acessar trabalho ou escola.'
+        }
+        else {
+            Write-Evento $Maquina "Tentativa de sincronização sem sucesso. $script:UltimaMensagem"
+        }
+    }
+    finally { $script:EmAcao = $false }
 }
 
-# Consulta a máquina e interrompe o acompanhamento no último estado ou em falha.
+# ----- Estados por tempo: depois do último estado da fonte -----
+#
+# Quando a máquina chega ao último estado da fonte, os horários das transições
+# de $EstadosPorTempo são calculados e salvos, e a fonte deixa de ser
+# consultada. Daí em diante, o estado depende só do relógio: depois de um
+# reboot, de uma hibernação ou de o programa ficar fechado, a máquina retoma
+# direto no estado correspondente à hora atual.
+#
+# Arquivo de horários: uma linha por máquina, no formato
+#   HOSTNAME|horário do 1º estado por tempo|horário do 2º|...
+# com os horários em UTC, no formato ISO 8601, imune a mudanças de fuso e de
+# horário de verão.
+
+# Hora atual em UTC. Isolada em uma função para os testes poderem simulá-la.
+function Get-Agora {
+    [DateTime]::UtcNow
+}
+
+# Horários em que cada estado por tempo começa, a partir do início dado.
+function New-HorariosPorTempo {
+    param([DateTime]$Inicio)
+
+    $horario = $Inicio
+    foreach ($etapa in $EstadosPorTempo) {
+        $horario = $horario.AddSeconds($etapa.Segundos)
+        $horario
+    }
+}
+
+# Carrega os horários salvos, uma vez por execução. Linhas inválidas, ou de
+# uma versão com outra quantidade de estados por tempo, são ignoradas.
+function Initialize-Horarios {
+    if ($null -ne $script:HorariosSalvos) { return }
+    $script:HorariosSalvos = @{}    # chave sem diferença entre maiúsculas e minúsculas
+    if (-not $ArquivoHorarios -or -not (Test-Path -LiteralPath $ArquivoHorarios -PathType Leaf)) { return }
+
+    try { $linhas = [IO.File]::ReadAllLines($ArquivoHorarios) }
+    catch {
+        # Não grava nada nesta execução, para não apagar o que não pôde ser lido
+        $script:SalvarHorarios = $false
+        Write-Mensagem "Não foi possível ler os horários salvos em $ArquivoHorarios`: $($_.Exception.Message)"
+        Write-Mensagem 'As alterações desta execução não serão salvas.'
+        return
+    }
+
+    foreach ($linha in $linhas) {
+        $partes = $linha.Trim() -split '\|'
+        if ($partes.Count -ne @($EstadosPorTempo).Count + 1 -or -not $partes[0]) { continue }
+        try {
+            $horarios = foreach ($texto in $partes[1..($partes.Count - 1)]) {
+                [DateTime]::Parse($texto, [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+            }
+            $script:HorariosSalvos[$partes[0]] = @($horarios)
+        }
+        catch { }
+    }
+}
+
+# Grava todos os horários conhecidos. Uma falha só é avisada.
+function Save-ArquivoHorarios {
+    if (-not $script:SalvarHorarios) { return }
+
+    try {
+        [void][IO.Directory]::CreateDirectory((Split-Path $ArquivoHorarios))
+        $linhas = foreach ($nome in $script:HorariosSalvos.Keys) {
+            (@($nome) + @($script:HorariosSalvos[$nome] | ForEach-Object { $_.ToString('o') })) -join '|'
+        }
+        # Grava em um arquivo temporário e troca: uma falha no meio não corrompe o arquivo.
+        # [NullString]::Value, e não $null, que o PowerShell passaria como texto vazio.
+        $temporario = "$ArquivoHorarios.tmp"
+        [IO.File]::WriteAllLines($temporario, [string[]]@($linhas))
+        if (Test-Path -LiteralPath $ArquivoHorarios) { [IO.File]::Replace($temporario, $ArquivoHorarios, [NullString]::Value) }
+        else { [IO.File]::Move($temporario, $ArquivoHorarios) }
+    }
+    catch {
+        Write-Mensagem "Não foi possível salvar os horários em $ArquivoHorarios`: $($_.Exception.Message)"
+    }
+}
+
+# Horários salvos de uma máquina, ou nada.
+function Get-HorariosSalvos {
+    param([string]$Nome)
+
+    Initialize-Horarios
+    $script:HorariosSalvos[$Nome]
+}
+
+# Salva os horários de uma máquina; sem horários, apaga o registro dela.
+function Set-HorariosSalvos {
+    param([string]$Nome, $Horarios)
+
+    Initialize-Horarios
+    if ($Horarios) { $script:HorariosSalvos[$Nome] = @($Horarios) }
+    elseif ($script:HorariosSalvos.ContainsKey($Nome)) { $script:HorariosSalvos.Remove($Nome) }
+    else { return }
+    Save-ArquivoHorarios
+}
+
+# Atualiza o estado de uma máquina na fase por tempo, pela hora atual.
+function Update-EstadoPorTempo {
+    param($Maquina)
+
+    $agora = Get-Agora
+    $estado = $script:Fonte.Estados[-1]
+    for ($i = 0; $i -lt @($EstadosPorTempo).Count; $i++) {
+        if ($agora -ge $Maquina.Horarios[$i]) { $estado = $EstadosPorTempo[$i].Nome }
+    }
+
+    if ($estado -ne $Maquina.Estado) {
+        $Maquina.Estado = $estado
+        $Maquina.Posicao = [array]::IndexOf(@(Get-EstadosPossiveis), $estado)
+        Write-Evento $Maquina $estado
+    }
+
+    if ($Maquina.Posicao -eq $Maquina.Total - 1) {
+        $Maquina.Situacao = 'Concluida'
+    }
+}
+
+# Começa a fase por tempo: salva os horários e libera a fonte (no -Demo, a thread).
+function Start-FasePorTempo {
+    param($Maquina)
+
+    $Maquina.Horarios = @(New-HorariosPorTempo (Get-Agora))
+    Set-HorariosSalvos $Maquina.Nome $Maquina.Horarios
+    Stop-Monitoramento $Maquina
+    $Maquina.Fase = 'Tempo'
+    Update-EstadoPorTempo $Maquina
+}
+
+# Retoma a fase por tempo de uma máquina com horários salvos, sem consultar a
+# fonte. Devolve $true se retomou.
+function Resume-FasePorTempo {
+    param($Maquina)
+
+    $horarios = Get-HorariosSalvos $Maquina.Nome
+    if (-not $horarios) { return $false }
+
+    $Maquina.Horarios = @($horarios)
+    $Maquina.Fase = 'Tempo'
+    Write-Evento $Maquina 'Retomando pelos horários salvos'
+    Update-EstadoPorTempo $Maquina
+    return $true
+}
+
+# Consulta a máquina. No último estado da fonte, passa aos estados por tempo;
+# em falha, interrompe o acompanhamento.
 function Update-Maquina {
     param($Maquina)
+
+    # Na fase por tempo, a fonte já não é consultada
+    if ($Maquina.Fase -eq 'Tempo') {
+        Update-EstadoPorTempo $Maquina
+        return
+    }
 
     try { $estado = & $script:Fonte.Consultar $Maquina.Conexao }
     catch {
@@ -333,9 +581,9 @@ function Update-Maquina {
         if ($estado -eq $EstadoAcaoEntraID) { Invoke-AcaoEntraID $Maquina }
     }
 
-    if ($Maquina.Posicao -eq $Maquina.Total - 1) {
-        $Maquina.Situacao = 'Concluida'
-        Stop-Monitoramento $Maquina
+    # No último estado da fonte, começam os estados por tempo
+    if ($estado -eq $script:Fonte.Estados[-1]) {
+        Start-FasePorTempo $Maquina
     }
 }
 
@@ -345,10 +593,14 @@ function Start-Acompanhamento {
         Nome     = $env:COMPUTERNAME
         Estado   = 'Sem informação'
         Posicao  = -1         # posição do estado na lista da fonte; -1 = desconhecido
-        Total    = $script:Fonte.Estados.Count
+        Total    = @(Get-EstadosPossiveis).Count
         Situacao = 'Ativa'    # Ativa, Concluida ou Falha
         Conexao  = $null
+        Fase     = 'Fonte'    # Fonte ou Tempo (ver Estados por tempo)
+        Horarios = $null
     }
+
+    if (Resume-FasePorTempo $script:Maquina) { return }
 
     try { $script:Maquina.Conexao = & $script:Fonte.Iniciar $script:Maquina.Nome }
     catch {
@@ -364,7 +616,7 @@ function Update-Monitoramento {
 
 # Textos de todos os estados possíveis, em ordem.
 function Get-EstadosPossiveis {
-    $script:Fonte.Estados
+    @($script:Fonte.Estados) + @($EstadosPorTempo | ForEach-Object { $_.Nome })
 }
 
 # ----- Interface: usa só as funções e os dados do monitoramento -----
@@ -443,6 +695,8 @@ function Show-Interface {
     $relogio = [Windows.Threading.DispatcherTimer]::new()
     $relogio.Interval = [timespan]::FromSeconds($IntervaloConsultaSegundos)
     $relogio.Add_Tick({
+        # Durante uma ação, a janela processa eventos e este relógio dispararia de novo
+        if ($script:EmAcao) { return }
         Update-Monitoramento
         Update-Tela $tela
     })
@@ -451,6 +705,9 @@ function Show-Interface {
     $antiBloqueio.Interval = [timespan]::FromSeconds($IntervaloAntiBloqueioSegundos)
     $antiBloqueio.Add_Tick({ Invoke-MovimentoMouse })
 
+    # Processa os eventos pendentes da janela: desenho, cliques, mouse
+    $script:AoAguardar = { $janela.Dispatcher.Invoke([Action] { }, [Windows.Threading.DispatcherPriority]::Background) }
+
     Update-Tela $tela
     $relogio.Start()
     if (Initialize-AntiBloqueio) { $antiBloqueio.Start() }
@@ -458,6 +715,7 @@ function Show-Interface {
     finally {
         $relogio.Stop()
         $antiBloqueio.Stop()
+        $script:AoAguardar = $null
     }
 }
 
@@ -475,7 +733,10 @@ function Invoke-Agente {
 
         # Fechada no último estado, o provisionamento terminou: o agente não
         # precisa mais voltar no logon. Fechada antes, ele volta.
-        if ($script:Maquina.Situacao -eq 'Concluida') { Unregister-InicioAutomatico }
+        if ($script:Maquina.Situacao -eq 'Concluida') {
+            Unregister-InicioAutomatico
+            Set-HorariosSalvos $script:Maquina.Nome $null
+        }
         return 0
     }
     catch {
