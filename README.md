@@ -61,7 +61,7 @@ Versão simplificada do monitor, para rodar na própria máquina sendo provision
 .\AgenteProvisionamento.ps1 [opções]
 ```
 
-Aceita as mesmas opções `-Demo` (padrão), `-Sync` e `-Ajuda` do monitor. Qualquer outra opção é recusada com o código de saída 2.
+Aceita as mesmas opções `-Demo`, `-Sync` e `-Ajuda` do monitor. Qualquer outra opção é recusada com o código de saída 2. Diferente do monitor, sem `-Demo` o agente usa a fonte de produção, ou seja, o onboarding real (ainda não implementado; ver [Organização do código](#organização-do-código)).
 
 ### Janela do agente
 
@@ -72,8 +72,8 @@ Se houver console, cada mudança de estado também é escrita nele, com o hostna
 
 ### Comportamento até o fim do provisionamento
 
-- **Volta após reinicializar:** ao abrir, o agente se registra para abrir sozinho no logon do usuário atual (chave `Run` em `HKCU`, sem exigir administrador). Após um reboot, ele recomeça do primeiro estado ou, se já estava nos estados por tempo, retoma no estado correspondente à hora atual.
-- **Encerramento:** fechar a janela no último estado remove esse registro. Fechada antes disso, ela volta no próximo logon. Os horários salvos ficam em `%LOCALAPPDATA%\AgenteProvisionamento\horarios.txt`.
+- **Volta após reinicializar:** ao abrir, o agente se registra para abrir sozinho no logon do usuário atual (chave `Run` em `HKCU`, sem exigir administrador), com a mesma fonte: aberto com `-Demo`, volta com `-Demo`. Após um reboot, ele recomeça do primeiro estado ou, se já estava nos estados por tempo, retoma no estado correspondente à hora atual.
+- **Encerramento:** fechar a janela no último estado remove esse registro. Fechada antes disso, ela volta no próximo logon. Os horários salvos ficam em `%LOCALAPPDATA%\AgenteProvisionamento\horarios.txt` (com `-Demo`, em `horarios-demo.txt`, para não se misturarem ao onboarding real).
 - **Sem bloqueio de tela:** a cada 60 segundos, enquanto a janela estiver aberta, o agente move o mouse 1 pixel para a esquerda e o devolve à posição original. O movimento conta como atividade para o Windows e adia o bloqueio por inatividade.
 - **Ação no Entra ID:** quando a interface percebe o estado definido em `$EstadoAcaoEntraID` (hoje, "Entra ID OK"), ela executa a ação (`Update-Acoes`, que chama `Invoke-AcaoEntraID`). A fonte de estados e o monitoramento só informam o estado; trocar o simulador pela fonte real não muda o disparo. Ela executa o `gpupdate /force` e, quando ele termina, tenta a sincronização com Trabalho ou Escola. O andamento aparece só no console, se houver: o início de cada ação, a saída do `gpupdate` e o resultado da tentativa de sincronização. Se a sincronização der certo, a mensagem sugere revisar as configurações em **Configurações > Contas > Acessar trabalho ou escola**. As duas ações são síncronas e rodam em sequência, dentro do estado "Entra ID OK": até terminarem, a janela não consulta o estado, que continua o mesmo. A janela continua respondendo durante as ações. Se ele perguntar se pode fazer logoff ou reiniciar, a resposta é não.
 
@@ -81,7 +81,7 @@ O registro de início automático aponta para o local atual do script. Se o arqu
 
 ## Estados do onboarding
 
-Os estados ficam em duas constantes no início de cada script: `$EstadosDaFonte`, informados pela fonte, e `$EstadosPorTempo`, alcançados pela passagem do tempo depois do último estado da fonte.
+Os estados vêm de duas configurações no início de cada script: os da fonte em uso, em `$FontesOnboarding`, e os de `$EstadosPorTempo`, alcançados pela passagem do tempo depois do último estado da fonte. Na fonte de demonstração, são estes:
 
 | # | Estado | Origem |
 |---|---|---|
@@ -102,15 +102,19 @@ Os horários ficam em `horarios.txt`, na pasta de cada script em `%LOCALAPPDATA%
 
 ## Organização do código
 
-- **Fonte de estados:** informa os estados, em ordem, e o estado atual de cada máquina. Hoje existe só o simulador (`New-FonteDemo`).
+- **Fonte de informações do onboarding:** informa os estados, em ordem, e o estado atual de cada máquina. As fontes ficam configuradas no início de cada script, em `$FontesOnboarding`: para cada uma, os nomes dos estados e as funções de início, consulta e encerramento. O programa principal só escolhe uma fonte pelo nome e a entrega ao monitoramento.
+  - **Demo:** o simulador. Só é usado como demonstração.
+  - **Producao:** o onboarding real, ainda não implementado. Informa dois estados provisórios, "Não implementado" e "Ainda não implementado", e fica sempre no primeiro. As funções dela (`Get-EstadosFonteProducao`, `Start-FonteProducao`, `Get-EstadoFonteProducao` e `Stop-FonteProducao`) trazem comentários que orientam a implementação.
+
+  `-Demo` força a demonstração. Sem ele, vale a fonte de `$FontePadrao`: no agente, `'Producao'`; no monitor, ainda `'Demo'`.
 - **Monitoramento:** mantém a lista de máquinas e consulta a fonte a cada 2 segundos.
 - **Interface:** usa só o monitoramento e não conhece a fonte.
 
-Para o status real, basta criar outra fonte no mesmo formato, descrito nos comentários do script. O agente segue a mesma divisão, com o monitoramento limitado à máquina atual.
+Para o status real, basta implementar as funções da fonte de produção. O agente segue a mesma divisão, com o monitoramento limitado à máquina atual.
 
 ## Próximas etapas
 
-- **Status real:** consultar o onboarding de verdade, no lugar da simulação, que hoje é o comportamento padrão.
+- **Status real:** implementar a fonte de produção e, no monitor, torná-la a padrão (`$FontePadrao`), como já é no agente.
 
 ## Requisitos
 

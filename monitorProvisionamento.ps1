@@ -51,19 +51,52 @@ param(
 $TempoLimiteSyncSegundos = 120
 $IntervaloConsultaSegundos = 2
 
+# ----- Fonte de informações do onboarding: configuração -----
+#
+# A fonte informa os estados do onboarding de cada máquina. O resto do
+# programa só a conhece por esta configuração: o programa principal escolhe
+# uma fonte pelo nome e a entrega ao monitoramento (Get-FonteOnboarding).
+# Cada fonte é uma tabela com:
+#   Estados    enumera os nomes dos estados, em ordem. O último encerra a
+#              parte da fonte; depois dele vêm os estados por tempo
+#              ($EstadosPorTempo). Executado uma vez, ao escolher a fonte.
+#   Iniciar    recebe o hostname, começa a acompanhá-lo e devolve uma
+#              "conexão", de formato livre, usada pelas outras duas funções
+#   Consultar  recebe a conexão e devolve o nome do estado atual, um dos de
+#              Estados. Deve ser rápida: roda na thread da janela. Gera uma
+#              exceção em caso de falha.
+#   Encerrar   recebe a conexão e libera os recursos dela. Não é chamada se
+#              a conexão for $null.
+$FontesOnboarding = @{
+    # Demonstração: o simulador (seção "Fonte de demonstração"). Percorre os
+    # estados do onboarding híbrido no Microsoft 365, do AD ao Defender,
+    # avançando sozinho, em tempo aleatório.
+    Demo     = @{
+        Estados   = { 'Active Directory OK'; 'Entra ID OK'; 'Intune OK'; 'Defender OK' }
+        Iniciar   = { param($Nome) Start-Simulador }
+        Consultar = { param($Conexao) Get-EstadoOnboarding $Conexao }
+        Encerrar  = { param($Conexao) Stop-Simulador $Conexao }
+    }
+    # Produção: o onboarding real, ainda não implementado (seção "Fonte de
+    # produção")
+    Producao = @{
+        Estados   = { Get-EstadosFonteProducao }
+        Iniciar   = { param($Nome) Start-FonteProducao $Nome }
+        Consultar = { param($Conexao) Get-EstadoFonteProducao $Conexao }
+        Encerrar  = { param($Conexao) Stop-FonteProducao $Conexao }
+    }
+}
+
+# Fonte usada sem -Demo. Continua 'Demo' enquanto a fonte de produção não for
+# implementada; depois, troque para 'Producao'.
+$FontePadrao = 'Demo'
+
 # ----- Estados do onboarding -----
 
-# Estados informados pela fonte, em ordem (no -Demo, pelo simulador).
-$EstadosDaFonte = @(
-    'Active Directory OK'
-    'Entra ID OK'
-    'Intune OK'
-    'Defender OK'
-)
-
-# Estados alcançados só pela passagem do tempo, depois do último estado da
-# fonte, nesta ordem. Segundos: espera a partir da chegada ao estado anterior;
-# com 15 e 20, "Equipamento OK" vem 35 segundos depois de "Defender OK".
+# Depois do último estado da fonte, vêm estes, alcançados só pela passagem
+# do tempo, nesta ordem. Segundos: espera a partir da chegada ao estado anterior;
+# com 15 e 20, "Equipamento OK" vem 35 segundos depois do último estado da
+# fonte.
 # Os horários são salvos e sobrevivem a reboot e hibernação (ver "Estados por
 # tempo", mais abaixo).
 $EstadosPorTempo = @(
@@ -160,12 +193,11 @@ function Invoke-Sincronizacao {
     return 0
 }
 
-# ----- Simulador: fonte de estados do -Demo -----
+# ----- Fonte de demonstração (Demo): o simulador -----
 
-# Devolve, em ordem, os estados do onboarding de um computador novo
-# no Microsoft 365 (ingresso híbrido), do AD até a sincronização com o Intune.
+# Devolve, em ordem, os estados da fonte de demonstração, os da configuração.
 function Get-EstadosOnboarding {
-    $EstadosDaFonte
+    @(& $FontesOnboarding.Demo.Estados)
 }
 
 # Inicia o simulador em uma thread isolada (runspace). Ela avança um estado a
@@ -229,24 +261,98 @@ function Stop-Simulador {
     $Simulador.Runspace.Dispose()
 }
 
-# Adapta o simulador ao formato de fonte usado pelo monitoramento.
-function New-FonteDemo {
+# ----- Fonte de produção (Producao): o onboarding real, a implementar -----
+#
+# Mesmo formato da fonte de demonstração (ver a configuração no início do
+# script). Enquanto não for implementada, informa só dois estados provisórios
+# e fica sempre no primeiro.
+
+# Devolve, em ordem, os nomes dos estados do onboarding real.
+function Get-EstadosFonteProducao {
+    # A implementar: devolver, do primeiro ao último, os nomes dos estados que
+    # Get-EstadoFonteProducao pode informar. Exemplo, no onboarding híbrido:
+    #   'Active Directory OK', 'Entra ID OK', 'Intune OK', 'Defender OK'
+    # O último encerra a parte da fonte e dá início aos estados por tempo. No
+    # agente, um deles deve ser $EstadoAcaoEntraID, que dispara o gpupdate e a
+    # sincronização.
+
+    # Provisório, até a implementação:
+    'Não implementado'
+    'Ainda não implementado'
+}
+
+# Começa a acompanhar o onboarding de uma máquina e devolve a "conexão".
+function Start-FonteProducao {
+    param([string]$Nome)
+
+    # A implementar: preparar o que a consulta precisa para a máquina $Nome e
+    # devolver isso como "conexão" (por exemplo, uma tabela com o hostname e
+    # uma sessão aberta). Ideias:
+    #   - a própria máquina (o agente): nada a abrir; a conexão pode ser só o
+    #     hostname.
+    #   - outra máquina (o monitor): abrir uma sessão remota, como
+    #     New-CimSession ou New-PSSession, ou preparar consultas ao AD, ao
+    #     Entra ID ou ao Intune (Microsoft Graph).
+    # Não deve demorar: roda na thread da janela. Uma falha deve gerar uma
+    # exceção; a máquina fica marcada com falha.
+    # Sem retorno, a conexão é $null e Stop-FonteProducao não é chamada.
+}
+
+# Devolve o nome do estado atual do onboarding.
+function Get-EstadoFonteProducao {
+    param($Conexao)
+
+    # A implementar: verificar, do último estado para o primeiro, qual já foi
+    # alcançado e devolver o nome dele, um dos de Get-EstadosFonteProducao.
+    # Verificações possíveis, na própria máquina:
+    #   - Active Directory: (Get-CimInstance Win32_ComputerSystem).PartOfDomain
+    #   - Entra ID: "AzureAdJoined : YES" na saída de dsregcmd /status
+    #   - Intune: uma inscrição MDM em HKLM:\SOFTWARE\Microsoft\Enrollments
+    #   - Defender for Endpoint: OnboardingState = 1 em
+    #     HKLM:\SOFTWARE\Microsoft\Windows Advanced Threat Protection\Status
+    # Deve ser rápida: roda na thread da janela, a cada consulta. Verificações
+    # lentas, como o dsregcmd, devem ser espaçadas ou feitas em segundo plano.
+    # Uma falha deve gerar uma exceção.
+
+    # Provisório, até a implementação: sempre o primeiro estado
+    'Não implementado'
+}
+
+# Libera os recursos da conexão.
+function Stop-FonteProducao {
+    param($Conexao)
+
+    # A implementar: liberar o que Start-FonteProducao abriu (sessões remotas,
+    # threads, arquivos temporários). Chamada quando a máquina chega ao último
+    # estado da fonte, é removida ou falha, e ao fechar o programa. Não é
+    # chamada se a conexão for $null.
+}
+
+# ----- Escolha da fonte -----
+
+# Monta, a partir da configuração, a fonte com o nome dado ('Demo' ou
+# 'Producao'), no formato que o monitoramento usa: os estados já enumerados.
+function Get-FonteOnboarding {
+    param([string]$Nome)
+
+    $configuracao = $FontesOnboarding[$Nome]
+    if (-not $configuracao) { throw "Fonte de informações do onboarding desconhecida: '$Nome'." }
+
+    $estados = @(& $configuracao.Estados)
+    if ($estados.Count -eq 0) { throw "A fonte '$Nome' não informou nenhum estado." }
+
     @{
-        Estados   = @(Get-EstadosOnboarding)
-        Iniciar   = { param($Nome) Start-Simulador }
-        Consultar = { param($Conexao) Get-EstadoOnboarding $Conexao }
-        Encerrar  = { param($Conexao) Stop-Simulador $Conexao }
+        Estados   = $estados
+        Iniciar   = $configuracao.Iniciar
+        Consultar = $configuracao.Consultar
+        Encerrar  = $configuracao.Encerrar
     }
 }
 
 # ----- Monitoramento: não depende da fonte nem da interface -----
 #
-# $script:Fonte é uma tabela com:
-#   Estados    textos dos estados, em ordem
-#   Iniciar    recebe o hostname e devolve uma "conexão", de formato livre
-#   Consultar  recebe a conexão e devolve o texto do estado atual, sem demora
-#              (roda na thread da janela); gera exceção em caso de falha
-#   Encerrar   recebe a conexão e libera os recursos dela
+# $script:Fonte é a fonte em uso, montada por Get-FonteOnboarding a partir da
+# configuração do início do script ($FontesOnboarding).
 
 # Devolve o motivo pelo qual o nome não pode ser incluído, ou vazio se puder.
 function Test-NomeMaquina {
@@ -902,7 +1008,14 @@ if ($Sync -and -not $Demo) {
     exit (Invoke-Sincronizacao)
 }
 
-# Padrão, com ou sem -Demo: a janela com o onboarding simulado
+# Padrão: a janela, com a fonte de informações do onboarding escolhida pelo
+# nome: -Demo força a demonstração; sem ele, vale $FontePadrao
+try { $fonte = Get-FonteOnboarding $(if ($Demo) { 'Demo' } else { $FontePadrao }) }
+catch {
+    Write-Mensagem $_.Exception.Message
+    exit 1
+}
 # Com "powershell.exe -File", PC-01,PC-02 chega como um único texto
 $nomes = @(if ($Maquinas) { $Maquinas -split ',' })
-exit (Invoke-Monitor -Fonte (New-FonteDemo) -Nomes $nomes)
+exit (Invoke-Monitor -Fonte $fonte -Nomes $nomes)
+
