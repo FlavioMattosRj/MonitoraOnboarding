@@ -65,7 +65,8 @@ $EstadosPorTempo = @(
     @{ Nome = 'Equipamento OK';      Segundos = 20 }
 )
 
-# Estado em que o agente reaplica as políticas e sincroniza (Invoke-AcaoEntraID)
+# Estado que, percebido pela interface (Update-Acoes), faz o agente reaplicar
+# as políticas e sincronizar (Start-AcaoEntraID)
 $EstadoAcaoEntraID = 'Entra ID OK'
 
 # Intervalo do movimento do mouse que evita o bloqueio de tela
@@ -83,15 +84,13 @@ $script:Fonte = $null
 # desligado se o arquivo existir mas não puder ser lido, para não sobrescrevê-lo.
 $ArquivoHorarios = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'AgenteProvisionamento\horarios.txt' }
 $script:SalvarHorarios = [bool]$ArquivoHorarios
+$script:HorariosSalvos = $null
 
-# Gancho que a interface define durante as ações do agente (Invoke-AcaoEntraID):
-# chamado durante as esperas, para a janela continuar respondendo.
-$script:AoAguardar = $null
-$script:EmAcao = $false
+# Execução em segundo plano da ação no Entra ID (ver Start-AcaoEntraID)
+$script:Acao = $null
 
 # Última mensagem escrita, usada para explicar uma sincronização sem sucesso
 $script:UltimaMensagem = ''
-$script:HorariosSalvos = $null
 
 # Única saída de mensagens do script. Sem console, escrever na tela pode gerar
 # exceção; nesse caso a mensagem é descartada e a execução continua.
@@ -148,7 +147,7 @@ function Invoke-Sincronizacao {
                 Write-Mensagem "A sincronização não terminou em $TempoLimiteSyncSegundos segundos (estado: $($sessao.State))."
                 return 1
             }
-            Wait-Intervalo 500
+            Start-Sleep -Milliseconds 500
         }
 
         if ($sessao.ExtendedError) {
@@ -334,17 +333,7 @@ function Set-Falha {
     Stop-Monitoramento $Maquina
 }
 
-
-# Espera o tempo dado. Com a janela aberta, ela continua respondendo.
-function Wait-Intervalo {
-    param([int]$Milissegundos)
-
-    $relogio = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        if ($script:AoAguardar) { & $script:AoAguardar }
-        Start-Sleep -Milliseconds 50
-    } while ($relogio.ElapsedMilliseconds -lt $Milissegundos)
-}
+# ----- Ações do agente: disparadas pela interface (Update-Acoes) -----
 
 # Executa o gpupdate /force e só retorna quando ele termina. A saída dele vai
 # para o console. Devolve $true se ele terminou sem erro.
@@ -371,7 +360,8 @@ function Invoke-Gpupdate {
         $processo.StandardInput.Close()
         $saida = $processo.StandardOutput.ReadToEndAsync()
         $erros = $processo.StandardError.ReadToEndAsync()
-        while (-not $processo.HasExited) { Wait-Intervalo 200 }
+        # Espera em passos curtos, para a execução poder ser interrompida
+        while (-not $processo.WaitForExit(200)) { }
         $processo.WaitForExit()
 
         foreach ($linha in ($saida.Result + "`n" + $erros.Result) -split '\r?\n') {
@@ -386,29 +376,97 @@ function Invoke-Gpupdate {
     }
 }
 
-# Chamada uma vez, ao chegar ao estado $EstadoAcaoEntraID: reaplica as
-# políticas de grupo e, a seguir, tenta a sincronização com Trabalho ou Escola.
-# As duas ações rodam em sequência, na thread da janela, e o andamento vai
-# só para o console. A janela continua respondendo, mas o estado só volta a
-# ser consultado no fim.
+# Reaplica as políticas de grupo e, quando termina, tenta a sincronização com
+# Trabalho ou Escola. Roda em segundo plano (Start-AcaoEntraID); o andamento
+# vai só para o console.
 function Invoke-AcaoEntraID {
     param($Maquina)
 
-    $script:EmAcao = $true
-    try {
-        Write-Evento $Maquina 'Aplicando as políticas de grupo (gpupdate /force)...'
-        [void](Invoke-Gpupdate $Maquina)
+    Write-Evento $Maquina 'Aplicando as políticas de grupo (gpupdate /force)...'
+    [void](Invoke-Gpupdate $Maquina)
 
-        Write-Evento $Maquina 'Tentando sincronizar com Trabalho ou Escola...'
-        $script:UltimaMensagem = ''
-        if ((Invoke-Sincronizacao) -eq 0) {
-            Write-Evento $Maquina 'Sincronização bem-sucedida. Revise as configurações em Configurações > Contas > Acessar trabalho ou escola.'
-        }
-        else {
-            Write-Evento $Maquina "Tentativa de sincronização sem sucesso. $script:UltimaMensagem"
-        }
+    Write-Evento $Maquina 'Tentando sincronizar com Trabalho ou Escola...'
+    $script:UltimaMensagem = ''
+    if ((Invoke-Sincronizacao) -eq 0) {
+        Write-Evento $Maquina 'Sincronização bem-sucedida. Revise as configurações em Configurações > Contas > Acessar trabalho ou escola.'
     }
-    finally { $script:EmAcao = $false }
+    else {
+        Write-Evento $Maquina "Tentativa de sincronização sem sucesso. $script:UltimaMensagem"
+    }
+}
+
+# Chamada pela interface (Update-Acoes), ao perceber o estado
+# $EstadoAcaoEntraID. Executa
+# Invoke-AcaoEntraID em uma thread isolada (runspace): o gpupdate e a
+# sincronização seguem um após o outro, enquanto a janela continua
+# consultando e mostrando o estado. As mensagens da thread vão para uma fila,
+# escrita no console por Receive-AcaoEntraID.
+function Start-AcaoEntraID {
+    param($Maquina)
+
+    $fila = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $sessao = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($nome in 'Invoke-AcaoEntraID', 'Invoke-Gpupdate', 'Invoke-Sincronizacao', 'Write-Evento') {
+        $sessao.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new(
+            $nome, (Get-Item "function:$nome").Definition))
+    }
+    # Na thread, as mensagens vão para a fila, e não para o console
+    $sessao.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new('Write-Mensagem',
+        'param([string]$Texto = ''''); if ($Texto) { $script:UltimaMensagem = $Texto }; $Mensagens.Enqueue($Texto)'))
+    foreach ($variavel in @{ Mensagens = $fila; TempoLimiteSyncSegundos = $TempoLimiteSyncSegundos; UltimaMensagem = '' }.GetEnumerator()) {
+        $sessao.Variables.Add([Management.Automation.Runspaces.SessionStateVariableEntry]::new(
+            $variavel.Key, $variavel.Value, ''))
+    }
+
+    $runspace = [runspacefactory]::CreateRunspace($sessao)
+    $runspace.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $runspace
+    [void]$ps.AddCommand('Invoke-AcaoEntraID').AddArgument([pscustomobject]@{ Nome = $Maquina.Nome })
+
+    $script:Acao = [pscustomobject]@{
+        Maquina      = $Maquina
+        Mensagens    = $fila
+        Interrompida = $false
+        Runspace     = $runspace
+        PowerShell   = $ps
+        Execucao     = $ps.BeginInvoke()
+    }
+}
+
+# Escreve no console as mensagens da ação em segundo plano e, quando ela
+# termina, libera a thread. Chamada a cada consulta da janela.
+function Receive-AcaoEntraID {
+    $acao = $script:Acao
+    if (-not $acao) { return }
+
+    # Lido antes da fila: se já terminou, a fila já tem todas as mensagens
+    $terminou = $acao.Execucao.IsCompleted
+    $texto = $null
+    while ($acao.Mensagens.TryDequeue([ref]$texto)) { Write-Mensagem $texto }
+    if (-not $terminou) { return }
+
+    if ($acao.Interrompida) { Write-Evento $acao.Maquina 'Ação do Entra ID interrompida ao fechar o agente.' }
+    else {
+        try { [void]$acao.PowerShell.EndInvoke($acao.Execucao) }
+        catch { Write-Evento $acao.Maquina "Falha na ação do Entra ID: $($_.Exception.Message)" }
+    }
+    $acao.PowerShell.Dispose()
+    $acao.Runspace.Dispose()
+    $script:Acao = $null
+}
+
+# Interrompe a ação em segundo plano, se ainda estiver rodando. Um gpupdate já
+# iniciado continua sozinho até o fim.
+function Stop-AcaoEntraID {
+    $acao = $script:Acao
+    if (-not $acao) { return }
+
+    if (-not $acao.Execucao.IsCompleted) {
+        $acao.PowerShell.Stop()
+        $acao.Interrompida = $true
+    }
+    Receive-AcaoEntraID
 }
 
 # ----- Estados por tempo: depois do último estado da fonte -----
@@ -578,7 +636,6 @@ function Update-Maquina {
         $Maquina.Estado = $estado
         $Maquina.Posicao = [array]::IndexOf($script:Fonte.Estados, $estado)
         Write-Evento $Maquina $estado
-        if ($estado -eq $EstadoAcaoEntraID) { Invoke-AcaoEntraID $Maquina }
     }
 
     # No último estado da fonte, começam os estados por tempo
@@ -669,6 +726,24 @@ function Update-Tela {
     [Windows.Automation.AutomationProperties]::SetName($Tela.Marca, "$($maquina.Nome): $($maquina.Estado)")
 }
 
+# Último estado percebido pela interface (ver Update-Acoes)
+$script:EstadoPercebido = $null
+
+# Controlador das ações do agente. A cada consulta, a interface percebe o
+# estado mostrado e decide: ao perceber a chegada a $EstadoAcaoEntraID,
+# dispara a ação no Entra ID, uma vez só. O monitoramento e a fonte só
+# informam o estado; não disparam nada. Também repassa ao console as
+# mensagens da ação em andamento.
+function Update-Acoes {
+    Receive-AcaoEntraID
+
+    $estado = $script:Maquina.Estado
+    if ($estado -eq $script:EstadoPercebido) { return }
+    $script:EstadoPercebido = $estado
+
+    if ($estado -eq $EstadoAcaoEntraID) { Start-AcaoEntraID $script:Maquina }
+}
+
 # Mostra a janela e só retorna quando ela é fechada.
 function Show-Interface {
     $janela = [Windows.Markup.XamlReader]::Parse(@'
@@ -695,27 +770,23 @@ function Show-Interface {
     $relogio = [Windows.Threading.DispatcherTimer]::new()
     $relogio.Interval = [timespan]::FromSeconds($IntervaloConsultaSegundos)
     $relogio.Add_Tick({
-        # Durante uma ação, a janela processa eventos e este relógio dispararia de novo
-        if ($script:EmAcao) { return }
         Update-Monitoramento
         Update-Tela $tela
+        Update-Acoes
     })
 
     $antiBloqueio = [Windows.Threading.DispatcherTimer]::new()
     $antiBloqueio.Interval = [timespan]::FromSeconds($IntervaloAntiBloqueioSegundos)
     $antiBloqueio.Add_Tick({ Invoke-MovimentoMouse })
 
-    # Processa os eventos pendentes da janela: desenho, cliques, mouse
-    $script:AoAguardar = { $janela.Dispatcher.Invoke([Action] { }, [Windows.Threading.DispatcherPriority]::Background) }
-
     Update-Tela $tela
+    Update-Acoes
     $relogio.Start()
     if (Initialize-AntiBloqueio) { $antiBloqueio.Start() }
     try { [void]$janela.ShowDialog() }
     finally {
         $relogio.Stop()
         $antiBloqueio.Stop()
-        $script:AoAguardar = $null
     }
 }
 
@@ -746,10 +817,32 @@ function Invoke-Agente {
     finally {
         # Executado também em caso de erro ou Ctrl+C
         if ($script:Maquina) { Stop-Monitoramento $script:Maquina }
+        Stop-AcaoEntraID
     }
 }
 
 # Programa principal
+
+# A janela e a sincronização usam APIs que só o Windows PowerShell 5.1
+# carrega, presente em todo Windows 10 e 11. Aberto no PowerShell 7 (padrão
+# da extensão PowerShell do VS Code, se ele estiver instalado), o agente se
+# reabre no Windows PowerShell, pelo caminho completo, com as mesmas opções,
+# e devolve o código de saída dele. Só o 7 ('Core') é reaberto: um Windows
+# PowerShell anterior ao 5.1 não tem PSEdition e entraria em ciclo.
+if ($PSVersionTable.PSEdition -eq 'Core') {
+    $opcoes = @(foreach ($nome in $PSBoundParameters.Keys) { if ($PSBoundParameters[$nome]) { "-$nome" } }) + @($args)
+    $argumentos = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath) + $opcoes
+    $inicio = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+    $inicio.Arguments = ($argumentos | ForEach-Object { '"{0}"' -f $_ }) -join ' '
+    $inicio.UseShellExecute = $false    # mesmo console: as mensagens continuam aqui
+    # Sem a lista de pastas de módulos do PowerShell 7: herdada, ela faria o
+    # Windows PowerShell carregar módulos do 7. Sem ela, ele monta a própria.
+    [void]$inicio.Environment.Remove('PSModulePath')
+    $processo = [Diagnostics.Process]::Start($inicio)
+    $processo.WaitForExit()
+    exit $processo.ExitCode
+}
+
 if ($args.Count -gt 0) {
     Write-Mensagem "Parâmetro desconhecido: $($args -join ' ')"
     Write-Mensagem
