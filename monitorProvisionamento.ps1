@@ -3,7 +3,8 @@
     Monitora o provisionamento (onboarding) da máquina em que é executado.
 .DESCRIPTION
     Requer o Windows PowerShell 5.1. Sem parâmetros, abre a janela do monitor com
-    um onboarding simulado, como -Demo.
+    o onboarding real (fonte de produção, ainda não implementada); com -Demo,
+    com um onboarding simulado.
 
     Códigos de saída:
       0  sucesso
@@ -14,10 +15,11 @@
 .PARAMETER Sync
     Pede a sincronização com Empresa/Escola (MDM) e aguarda o término.
 .PARAMETER Demo
-    Abre a janela do monitor com um onboarding simulado. Não consulta nem
-    altera a máquina e tem precedência sobre -Sync. É o comportamento padrão.
+    Abre a janela do monitor com um onboarding simulado (fonte de
+    demonstração). Não consulta nem altera a máquina e tem precedência sobre
+    -Sync.
 .PARAMETER Maquinas
-    Outros hostnames a simular, separados por vírgula. O computador atual é
+    Outros hostnames a acompanhar, separados por vírgula. O computador atual é
     sempre o primeiro da lista.
 
     A lista de máquinas da janela é salva em
@@ -87,9 +89,8 @@ $FontesOnboarding = @{
     }
 }
 
-# Fonte usada sem -Demo. Continua 'Demo' enquanto a fonte de produção não for
-# implementada; depois, troque para 'Producao'.
-$FontePadrao = 'Demo'
+# Fonte usada sem -Demo: a de produção. -Demo usa a de demonstração.
+$FontePadrao = 'Producao'
 
 # ----- Estados do onboarding -----
 
@@ -110,7 +111,10 @@ $script:Fonte = $null
 
 # Horários das transições por tempo, salvos na área local do usuário. Fica
 # desligado se o arquivo existir mas não puder ser lido, para não sobrescrevê-lo.
-$ArquivoHorarios = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'MonitorProvisionamento\horarios.txt' }
+# A demonstração usa outro arquivo, para não se misturar ao onboarding real.
+$ArquivoHorarios = if ($env:LOCALAPPDATA) {
+    Join-Path $env:LOCALAPPDATA "MonitorProvisionamento\$(if ($Demo) { 'horarios-demo.txt' } else { 'horarios.txt' })"
+}
 $script:SalvarHorarios = [bool]$ArquivoHorarios
 $script:HorariosSalvos = $null
 
@@ -134,13 +138,13 @@ function Show-Ajuda {
     Write-Mensagem '  .\monitorProvisionamento.ps1 [opções]'
     Write-Mensagem
     Write-Mensagem 'Opções (maiúsculas e minúsculas são equivalentes):'
-    Write-Mensagem '  -Demo    Abre a janela do monitor com um onboarding simulado (padrão).'
+    Write-Mensagem '  -Demo    Abre a janela do monitor com um onboarding simulado.'
     Write-Mensagem '  -Maquinas PC-01,PC-02'
     Write-Mensagem '           Já começa também com estas máquinas.'
     Write-Mensagem '  -Sync    Pede a sincronização com Empresa/Escola (MDM).'
     Write-Mensagem '  -Ajuda   Mostra esta ajuda. Também aceita -Help.'
     Write-Mensagem
-    Write-Mensagem 'Sem opções, abre a janela do monitor, como -Demo.'
+    Write-Mensagem 'Sem opções, abre a janela do monitor com o onboarding real.'
 }
 
 # Pede a sincronização MDM e devolve o código de saída do script.

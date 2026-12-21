@@ -17,7 +17,7 @@ Scripts em PowerShell 5 para acompanhar o onboarding de máquinas em Microsoft 3
 
 | Opção | O que faz |
 |---|---|
-| *(nenhuma)* | Igual a `-Demo`. |
+| *(nenhuma)* | Abre a janela do monitor com o onboarding real (fonte de produção, ainda não implementada: todas as máquinas ficam em "Não implementado"). |
 | `-Ajuda` | Mostra as opções. Também aceita `-Help`. |
 | `-Sync` | Pede a sincronização com Empresa/Escola (MDM) e aguarda o término. |
 | `-Demo` | Abre a janela do monitor com um onboarding simulado do computador atual. Outras máquinas podem ser incluídas pelo botão **+**. Não consulta nem altera a máquina. |
@@ -61,7 +61,7 @@ Versão simplificada do monitor, para rodar na própria máquina sendo provision
 .\AgenteProvisionamento.ps1 [opções]
 ```
 
-Aceita as mesmas opções `-Demo`, `-Sync` e `-Ajuda` do monitor. Qualquer outra opção é recusada com o código de saída 2. Diferente do monitor, sem `-Demo` o agente usa a fonte de produção, ou seja, o onboarding real (ainda não implementado; ver [Organização do código](#organização-do-código)).
+Aceita as mesmas opções `-Demo`, `-Sync` e `-Ajuda` do monitor. Qualquer outra opção é recusada com o código de saída 2. Como no monitor, sem `-Demo` o agente usa a fonte de produção, ou seja, o onboarding real (ainda não implementado; ver [Organização do código](#organização-do-código)).
 
 ### Janela do agente
 
@@ -98,7 +98,7 @@ Na simulação, cada máquina do monitor tem uma thread própria; no agente, há
 
 Ao chegar a "Defender OK", os horários dos dois estados seguintes são calculados e salvos, e a fonte deixa de ser consultada. Daí em diante, o estado depende só do relógio. Depois de um reboot, de uma hibernação ou de o programa ficar fechado, a máquina retoma direto no estado correspondente à hora atual, e a retomada é escrita no console.
 
-Os horários ficam em `horarios.txt`, na pasta de cada script em `%LOCALAPPDATA%` (`MonitorProvisionamento` ou `AgenteProvisionamento`), em UTC. O registro de uma máquina é apagado quando ela é removida do monitor ou quando a janela é fechada com ela no último estado.
+Os horários ficam em `horarios.txt` (com `-Demo`, em `horarios-demo.txt`), na pasta de cada script em `%LOCALAPPDATA%` (`MonitorProvisionamento` ou `AgenteProvisionamento`), em UTC. O registro de uma máquina é apagado quando ela é removida do monitor ou quando a janela é fechada com ela no último estado.
 
 ## Organização do código
 
@@ -106,7 +106,7 @@ Os horários ficam em `horarios.txt`, na pasta de cada script em `%LOCALAPPDATA%
   - **Demo:** o simulador. Só é usado como demonstração.
   - **Producao:** o onboarding real, ainda não implementado. Informa dois estados provisórios, "Não implementado" e "Ainda não implementado", e fica sempre no primeiro. As funções dela (`Get-EstadosFonteProducao`, `Start-FonteProducao`, `Get-EstadoFonteProducao` e `Stop-FonteProducao`) trazem comentários que orientam a implementação.
 
-  `-Demo` força a demonstração. Sem ele, vale a fonte de `$FontePadrao`: no agente, `'Producao'`; no monitor, ainda `'Demo'`.
+  `-Demo` força a demonstração. Sem ele, vale a fonte de `$FontePadrao`, `'Producao'` nos dois scripts.
 - **Monitoramento:** mantém a lista de máquinas e consulta a fonte a cada 2 segundos.
 - **Interface:** usa só o monitoramento e não conhece a fonte.
 
@@ -114,7 +114,7 @@ Para o status real, basta implementar as funções da fonte de produção. O age
 
 ## Próximas etapas
 
-- **Status real:** implementar a fonte de produção e, no monitor, torná-la a padrão (`$FontePadrao`), como já é no agente.
+- **Status real:** implementar as funções da fonte de produção, que já é a padrão nos dois scripts.
 
 ## Requisitos
 
