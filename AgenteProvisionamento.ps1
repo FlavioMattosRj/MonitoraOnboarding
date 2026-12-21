@@ -8,6 +8,11 @@
     Windows PowerShell 5.1. Sem parâmetros, acompanha um onboarding simulado,
     como -Demo.
 
+    Enquanto o provisionamento não termina, o agente:
+      - volta sozinho a cada logon do usuário atual (chave Run do HKCU); o
+        registro é removido quando a janela é fechada no último estado;
+      - evita o bloqueio de tela, movendo o mouse 1 pixel a cada 60 segundos.
+
     Códigos de saída:
       0  sucesso
       1  falha na sincronização ou ao abrir a janela
@@ -39,6 +44,16 @@ param(
 
 $TempoLimiteSyncSegundos = 120
 $IntervaloConsultaSegundos = 2
+
+# Estado em que o agente reaplica as políticas e sincroniza (Invoke-AcaoEntraID)
+$EstadoAcaoEntraID = 'Entra ID OK'
+
+# Intervalo do movimento do mouse que evita o bloqueio de tela
+$IntervaloAntiBloqueioSegundos = 60
+
+# Início automático no logon do usuário atual, até o último estado
+$ChaveInicioAutomatico = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$NomeInicioAutomatico = 'AgenteProvisionamento'
 
 # Máquina acompanhada e a fonte que informa os estados (ver Monitoramento)
 $script:Maquina = $null
@@ -113,6 +128,61 @@ function Invoke-Sincronizacao {
 
     Write-Mensagem 'Sincronização concluída.'
     return 0
+}
+
+# ----- Sistema: início automático e bloqueio de tela -----
+
+# Faz o agente abrir sozinho a cada logon do usuário atual. Não exige
+# administrador. Uma falha só é avisada: o acompanhamento continua.
+function Register-InicioAutomatico {
+    $powershell = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $comando = '"{0}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}"' -f $powershell, $PSCommandPath
+    try {
+        if (-not (Test-Path $ChaveInicioAutomatico)) { [void](New-Item $ChaveInicioAutomatico -Force) }
+        Set-ItemProperty -Path $ChaveInicioAutomatico -Name $NomeInicioAutomatico -Value $comando
+    }
+    catch { Write-Mensagem "Não foi possível ativar o início automático: $($_.Exception.Message)" }
+}
+
+# Desfaz Register-InicioAutomatico.
+function Unregister-InicioAutomatico {
+    try {
+        if (Get-ItemProperty -Path $ChaveInicioAutomatico -Name $NomeInicioAutomatico -ErrorAction SilentlyContinue) {
+            Remove-ItemProperty -Path $ChaveInicioAutomatico -Name $NomeInicioAutomatico
+        }
+    }
+    catch { Write-Mensagem "Não foi possível desativar o início automático: $($_.Exception.Message)" }
+}
+
+# Prepara o movimento do mouse. Devolve $false se não for possível.
+function Initialize-AntiBloqueio {
+    try {
+        if (-not ('AgenteProvisionamento.Mouse' -as [type])) {
+            $definicao = @(
+                '[DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);'
+                '[DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT ponto);'
+                '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);'
+                'public struct POINT { public int X; public int Y; }'
+            ) -join "`n"
+            Add-Type -Namespace AgenteProvisionamento -Name Mouse -MemberDefinition $definicao
+        }
+        return $true
+    }
+    catch {
+        Write-Mensagem "O bloqueio de tela não será evitado: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# Move o mouse 1 pixel para a esquerda e o devolve à posição original. O
+# movimento é uma entrada real, que reinicia a contagem de inatividade do
+# Windows; mudar só a posição (SetCursorPos) não reiniciaria. A volta usa a
+# posição salva, porque a aceleração do mouse pode alterar o movimento relativo.
+function Invoke-MovimentoMouse {
+    $ponto = New-Object AgenteProvisionamento.Mouse+POINT
+    if (-not [AgenteProvisionamento.Mouse]::GetCursorPos([ref]$ponto)) { return }
+    [AgenteProvisionamento.Mouse]::mouse_event(0x0001, -1, 0, 0, [UIntPtr]::Zero)    # 0x0001: movimento
+    [void][AgenteProvisionamento.Mouse]::SetCursorPos($ponto.X, $ponto.Y)
 }
 
 # ----- Simulador: fonte de estados do -Demo -----
@@ -234,6 +304,18 @@ function Set-Falha {
     Stop-Monitoramento $Maquina
 }
 
+# Chamada uma vez, ao chegar ao estado $EstadoAcaoEntraID. Na versão final,
+# reaplicará as políticas de grupo (gpupdate /force) e, a seguir, tentará a
+# sincronização (Invoke-Sincronizacao). Por enquanto, só registra o que fará.
+# Ela roda na thread da janela: como o gpupdate pode levar minutos, a versão
+# final deverá executá-lo em segundo plano, para a janela não travar.
+function Invoke-AcaoEntraID {
+    param($Maquina)
+
+    Write-Evento $Maquina 'gpupdate /force: ainda não executado nesta versão'
+    Write-Evento $Maquina 'Sincronização: ainda não executada nesta versão'
+}
+
 # Consulta a máquina e interrompe o acompanhamento no último estado ou em falha.
 function Update-Maquina {
     param($Maquina)
@@ -248,6 +330,7 @@ function Update-Maquina {
         $Maquina.Estado = $estado
         $Maquina.Posicao = [array]::IndexOf($script:Fonte.Estados, $estado)
         Write-Evento $Maquina $estado
+        if ($estado -eq $EstadoAcaoEntraID) { Invoke-AcaoEntraID $Maquina }
     }
 
     if ($Maquina.Posicao -eq $Maquina.Total - 1) {
@@ -364,9 +447,18 @@ function Show-Interface {
         Update-Tela $tela
     })
 
+    $antiBloqueio = [Windows.Threading.DispatcherTimer]::new()
+    $antiBloqueio.Interval = [timespan]::FromSeconds($IntervaloAntiBloqueioSegundos)
+    $antiBloqueio.Add_Tick({ Invoke-MovimentoMouse })
+
     Update-Tela $tela
     $relogio.Start()
-    try { [void]$janela.ShowDialog() } finally { $relogio.Stop() }
+    if (Initialize-AntiBloqueio) { $antiBloqueio.Start() }
+    try { [void]$janela.ShowDialog() }
+    finally {
+        $relogio.Stop()
+        $antiBloqueio.Stop()
+    }
 }
 
 # Acompanha a máquina na janela, até que ela seja fechada, e devolve o código
@@ -377,8 +469,13 @@ function Invoke-Agente {
     $script:Fonte = $Fonte
     try {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+        Register-InicioAutomatico
         Start-Acompanhamento
         Show-Interface
+
+        # Fechada no último estado, o provisionamento terminou: o agente não
+        # precisa mais voltar no logon. Fechada antes, ele volta.
+        if ($script:Maquina.Situacao -eq 'Concluida') { Unregister-InicioAutomatico }
         return 0
     }
     catch {
