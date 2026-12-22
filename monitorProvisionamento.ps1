@@ -3,7 +3,7 @@
     Monitora o provisionamento (onboarding) da máquina em que é executado.
 .DESCRIPTION
     Requer o Windows PowerShell 5.1. Sem parâmetros, abre a janela do monitor com
-    o onboarding real (fonte de produção, ainda não implementada); com -Demo,
+    a fonte de produção, que por enquanto consulta uma função mock; com -Demo,
     com um onboarding simulado.
 
     Códigos de saída:
@@ -66,9 +66,9 @@ $IntervaloConsultaSegundos = 2
 # conexão.
 #
 # Cada fonte é uma tabela com:
-#   Estados    enumera os nomes dos estados, em ordem. O último encerra a
-#              parte da fonte; depois dele vêm os estados por tempo
-#              ($EstadosPorTempo). Executado uma vez, ao escolher a fonte.
+#   Estados    enumera os nomes dos estados, em ordem. No último, a máquina é
+#              concluída e deixa de ser consultada. Executado uma vez, ao
+#              escolher a fonte.
 #   Iniciar    recebe o hostname, começa a acompanhá-lo e devolve o texto da
 #              "conexão", que identifica esse acompanhamento nas outras duas
 #              funções. Pode ser o próprio hostname.
@@ -79,16 +79,16 @@ $IntervaloConsultaSegundos = 2
 #              ela. Não é chamada se a conexão for vazia.
 $FontesOnboarding = @{
     # Demonstração: o simulador (seção "Fonte de demonstração"). Percorre os
-    # estados do onboarding híbrido no Microsoft 365, do AD ao Defender,
-    # avançando sozinho, em tempo aleatório.
+    # mesmos estados da fonte de produção, em ordem, avançando sozinho, em
+    # tempo aleatório.
     Demo     = @{
-        Estados   = { 'Active Directory OK'; 'Entra ID OK'; 'Intune OK'; 'Defender OK' }
+        Estados   = { Get-EstadosFonteProducao }
         Iniciar   = { param($Nome) Start-FonteDemo $Nome }
         Consultar = { param($Conexao) Get-EstadoFonteDemo $Conexao }
         Encerrar  = { param($Conexao) Stop-FonteDemo $Conexao }
     }
-    # Produção: o onboarding real, ainda não implementado (seção "Fonte de
-    # produção")
+    # Produção: o onboarding real, por enquanto com uma função mock no lugar da
+    # consulta (seção "Fonte de produção")
     Producao = @{
         Estados   = { Get-EstadosFonteProducao }
         Iniciar   = { param($Nome) Start-FonteProducao $Nome }
@@ -100,31 +100,9 @@ $FontesOnboarding = @{
 # Fonte usada sem -Demo: a de produção. -Demo usa a de demonstração.
 $FontePadrao = 'Producao'
 
-# ----- Estados do onboarding -----
-
-# Depois do último estado da fonte, vêm estes, alcançados só pela passagem
-# do tempo, nesta ordem. Segundos: espera a partir da chegada ao estado anterior;
-# com 15 e 20, "Equipamento OK" vem 35 segundos depois do último estado da
-# fonte.
-# Os horários são salvos e sobrevivem a reboot e hibernação (ver "Estados por
-# tempo", mais abaixo).
-$EstadosPorTempo = @(
-    @{ Nome = 'Aplicando Políticas'; Segundos = 15 }
-    @{ Nome = 'Equipamento OK';      Segundos = 20 }
-)
-
 # Máquinas acompanhadas e a fonte que informa os estados (ver Monitoramento)
 $script:Monitoradas = @()
 $script:Fonte = $null
-
-# Horários das transições por tempo, salvos na área local do usuário. Fica
-# desligado se o arquivo existir mas não puder ser lido, para não sobrescrevê-lo.
-# A demonstração usa outro arquivo, para não se misturar ao onboarding real.
-$ArquivoHorarios = if ($env:LOCALAPPDATA) {
-    Join-Path $env:LOCALAPPDATA "MonitorProvisionamento\$(if ($Demo) { 'horarios-demo.txt' } else { 'horarios.txt' })"
-}
-$script:SalvarHorarios = [bool]$ArquivoHorarios
-$script:HorariosSalvos = $null
 
 # Lista salva entre execuções, um hostname por linha. Fica desligada se o
 # arquivo existir mas não puder ser lido, para não sobrescrevê-lo.
@@ -307,25 +285,72 @@ function Stop-FonteDemo {
     Stop-Simulador $simulador
 }
 
-# ----- Fonte de produção (Producao): o onboarding real, a implementar -----
+# ----- Fonte de produção (Producao): o onboarding real, por enquanto com mock -----
 #
 # Mesmo formato da fonte de demonstração (ver a configuração no início do
-# script): todas as funções recebem e devolvem só texto. Enquanto não for
-# implementada, informa só dois estados provisórios e fica sempre no
-# primeiro.
+# script): todas as funções recebem e devolvem só texto. O estado vem de
+# Get-NewStatus365-Adaptado, por enquanto um mock.
 
-# Devolve, em ordem, os nomes dos estados do onboarding real.
+$SERVERAZURESERVICES = 'http://url.net'
+
+# Lê o atributo flags da conta de computador no Active Directory. Devolve um
+# inteiro, ou $null se o atributo não estiver preenchido. Zero é um valor
+# preenchido: para saber se há valor, compare com $null.
+# Gera uma exceção se a conta não existir ou se o domínio não responder.
+# Não requer o módulo ActiveDirectory: pesquisa o domínio do computador em que
+# o script roda, com o usuário atual.
+function Get-FlagsAD {
+    param([Parameter(Mandatory)][string]$Computer)
+
+    # Caracteres especiais em um filtro LDAP; a barra invertida vem primeiro
+    $conta = $Computer.Trim().Replace('\', '\5c').Replace('*', '\2a').Replace('(', '\28').Replace(')', '\29')
+
+    $pesquisa = [DirectoryServices.DirectorySearcher]::new("(&(objectCategory=computer)(sAMAccountName=$conta`$))")
+    try {
+        $pesquisa.ClientTimeout = [timespan]::FromSeconds(5)
+        [void]$pesquisa.PropertiesToLoad.Add('flags')
+        $resultado = $pesquisa.FindOne()
+    }
+    catch { throw "Não foi possível consultar $Computer no Active Directory: $($_.Exception.GetBaseException().Message)" }
+    finally { $pesquisa.Dispose() }
+
+    if ($null -eq $resultado) { throw "$Computer não foi encontrado no Active Directory." }
+
+    $valores = $resultado.Properties['flags']
+    if ($valores.Count -eq 0) { return $null }
+    return [int]$valores[0]
+}
+
+# MOCK: devolve um dos estados possíveis conforme a hora atual, o mesmo para
+# todas as máquinas. Não consulta $Computer nem $SERVERAZURESERVICES.
+# Ao mudar os estados, mude também Get-EstadosFonteProducao.
+function Get-NewStatus365-Adaptado {
+    param([Parameter(Mandatory)][string]$Computer)
+    $statusPossiveis = @(
+        'Indisponível'
+        'Fora do Domínio'
+        'Falha no PósBaixa: Falta flag'
+        'Aguardando ir para Entra'
+        'Entra ID OK'
+        'ATRIBUA ao usuario p/ ENTREGA'
+        'Equipamento OK'
+    )
+    $hora = (Get-Date).Hour
+    $indice = $hora % $statusPossiveis.Count
+    return $statusPossiveis[$indice]
+}
+
+# Devolve, em ordem, os estados que Get-NewStatus365-Adaptado pode informar,
+# com a mesma grafia. A ordem define a cor, do vermelho ao verde. No último,
+# a máquina é concluída e deixa de ser consultada.
 function Get-EstadosFonteProducao {
-    # A implementar: devolver, do primeiro ao último, os nomes dos estados que
-    # Get-EstadoFonteProducao pode informar. Exemplo, no onboarding híbrido:
-    #   'Active Directory OK', 'Entra ID OK', 'Intune OK', 'Defender OK'
-    # O último encerra a parte da fonte e dá início aos estados por tempo. No
-    # agente, um deles deve ser $EstadoAcaoEntraID, que dispara o gpupdate e a
-    # sincronização.
-
-    # Provisório, até a implementação:
-    'Não implementado'
-    'Ainda não implementado'
+    'Indisponível'
+    'Fora do Domínio'
+    'Falha no PósBaixa: Falta flag'
+    'Aguardando ir para Entra'
+    'Entra ID OK'
+    'ATRIBUA ao usuario p/ ENTREGA'
+    'Equipamento OK'
 }
 
 # Começa a acompanhar o onboarding de uma máquina e devolve o texto da
@@ -346,27 +371,20 @@ function Start-FonteProducao {
     # Não deve demorar: roda na thread da janela. Uma falha deve gerar uma
     # exceção; a máquina fica marcada com falha.
     # Sem retorno, a conexão fica vazia e Stop-FonteProducao não é chamada.
+
+    return $Nome
 }
 
-# Devolve o nome do estado atual do onboarding.
+# Devolve o nome do estado atual do onboarding, um dos de
+# Get-EstadosFonteProducao. A conexão é o próprio hostname (Start-FonteProducao).
 function Get-EstadoFonteProducao {
     param([string]$Conexao)
 
-    # A implementar: verificar, do último estado para o primeiro, qual já foi
-    # alcançado e devolver o nome dele, exatamente como em
-    # Get-EstadosFonteProducao (inclusive maiúsculas e minúsculas).
-    # Verificações possíveis, na própria máquina:
-    #   - Active Directory: (Get-CimInstance Win32_ComputerSystem).PartOfDomain
-    #   - Entra ID: "AzureAdJoined : YES" na saída de dsregcmd /status
-    #   - Intune: uma inscrição MDM em HKLM:\SOFTWARE\Microsoft\Enrollments
-    #   - Defender for Endpoint: OnboardingState = 1 em
-    #     HKLM:\SOFTWARE\Microsoft\Windows Advanced Threat Protection\Status
-    # Deve ser rápida: roda na thread da janela, a cada consulta. Verificações
-    # lentas, como o dsregcmd, devem ser espaçadas ou feitas em segundo plano.
-    # Uma falha deve gerar uma exceção.
-
-    # Provisório, até a implementação: sempre o primeiro estado
-    'Não implementado'
+    # Ao trocar o mock pela consulta real: ela roda na thread da janela, para
+    # cada máquina, a cada $IntervaloConsultaSegundos. Deve ser rápida, ou ser
+    # feita em segundo plano. Uma exceção marca a máquina com falha e encerra o
+    # acompanhamento dela.
+    Get-NewStatus365-Adaptado -Computer $Conexao
 }
 
 # Libera os recursos da conexão.
@@ -378,6 +396,8 @@ function Stop-FonteProducao {
     # tabela do script. Chamada quando a máquina chega ao último estado da
     # fonte, é removida ou falha, e ao fechar o programa. Não é chamada se a
     # conexão for vazia.
+
+    return $Conexao
 }
 
 # ----- Escolha da fonte -----
@@ -469,12 +489,9 @@ function Add-Maquina {
         Total    = @(Get-EstadosPossiveis).Count
         Situacao = 'Ativa'    # Ativa, Concluida ou Falha
         Conexao  = $null      # texto devolvido por Iniciar; vazio = sem conexão
-        Fase     = 'Fonte'    # Fonte ou Tempo (ver Estados por tempo)
-        Horarios = $null
     }
     $script:Monitoradas += $maquina
     Save-ListaMaquinas
-    if (Resume-FasePorTempo $maquina) { return }
 
     try { $maquina.Conexao = [string](& $script:Fonte.Iniciar $Nome) }
     catch {
@@ -490,7 +507,8 @@ function Stop-Monitoramento {
 
     if (-not $Maquina.Conexao) { return }
 
-    try { & $script:Fonte.Encerrar ([string]$Maquina.Conexao) }
+    # Descarta o retorno: ele se misturaria ao código de saída de Invoke-Monitor
+    try { [void](& $script:Fonte.Encerrar ([string]$Maquina.Conexao)) }
     catch { Write-Mensagem "$($Maquina.Nome): falha ao encerrar: $($_.Exception.Message)" }
     $Maquina.Conexao = $null
 }
@@ -503,16 +521,13 @@ function Remove-Maquina {
         Stop-Monitoramento $maquina
         $script:Monitoradas = @($script:Monitoradas | Where-Object Nome -ne $maquina.Nome)
         Save-ListaMaquinas
-        Set-HorariosSalvos $maquina.Nome $null
     }
 }
 
 # Remove as máquinas que chegaram ao último estado, exceto o computador atual.
 function LimpaConcluidos {
-    $removidas = @($script:Monitoradas | Where-Object { $_.Situacao -eq 'Concluida' -and -not $_.Atual })
     $script:Monitoradas = @($script:Monitoradas | Where-Object { $_.Situacao -ne 'Concluida' -or $_.Atual })
     Save-ListaMaquinas
-    foreach ($maquina in $removidas) { Set-HorariosSalvos $maquina.Nome $null }
 }
 
 function Write-Evento {
@@ -530,162 +545,10 @@ function Set-Falha {
     Stop-Monitoramento $Maquina
 }
 
-# ----- Estados por tempo: depois do último estado da fonte -----
-#
-# Quando a máquina chega ao último estado da fonte, os horários das transições
-# de $EstadosPorTempo são calculados e salvos, e a fonte deixa de ser
-# consultada. Daí em diante, o estado depende só do relógio: depois de um
-# reboot, de uma hibernação ou de o programa ficar fechado, a máquina retoma
-# direto no estado correspondente à hora atual.
-#
-# Arquivo de horários: uma linha por máquina, no formato
-#   HOSTNAME|horário do 1º estado por tempo|horário do 2º|...
-# com os horários em UTC, no formato ISO 8601, imune a mudanças de fuso e de
-# horário de verão.
-
-# Hora atual em UTC. Isolada em uma função para os testes poderem simulá-la.
-function Get-Agora {
-    [DateTime]::UtcNow
-}
-
-# Horários em que cada estado por tempo começa, a partir do início dado.
-function New-HorariosPorTempo {
-    param([DateTime]$Inicio)
-
-    $horario = $Inicio
-    foreach ($etapa in $EstadosPorTempo) {
-        $horario = $horario.AddSeconds($etapa.Segundos)
-        $horario
-    }
-}
-
-# Carrega os horários salvos, uma vez por execução. Linhas inválidas, ou de
-# uma versão com outra quantidade de estados por tempo, são ignoradas.
-function Initialize-Horarios {
-    if ($null -ne $script:HorariosSalvos) { return }
-    $script:HorariosSalvos = @{}    # chave sem diferença entre maiúsculas e minúsculas
-    if (-not $ArquivoHorarios -or -not (Test-Path -LiteralPath $ArquivoHorarios -PathType Leaf)) { return }
-
-    try { $linhas = [IO.File]::ReadAllLines($ArquivoHorarios) }
-    catch {
-        # Não grava nada nesta execução, para não apagar o que não pôde ser lido
-        $script:SalvarHorarios = $false
-        Write-Mensagem "Não foi possível ler os horários salvos em $ArquivoHorarios`: $($_.Exception.Message)"
-        Write-Mensagem 'As alterações desta execução não serão salvas.'
-        return
-    }
-
-    foreach ($linha in $linhas) {
-        $partes = $linha.Trim() -split '\|'
-        if ($partes.Count -ne @($EstadosPorTempo).Count + 1 -or -not $partes[0]) { continue }
-        try {
-            $horarios = foreach ($texto in $partes[1..($partes.Count - 1)]) {
-                [DateTime]::Parse($texto, [Globalization.CultureInfo]::InvariantCulture,
-                    [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-            }
-            $script:HorariosSalvos[$partes[0]] = @($horarios)
-        }
-        catch { }
-    }
-}
-
-# Grava todos os horários conhecidos. Uma falha só é avisada.
-function Save-ArquivoHorarios {
-    if (-not $script:SalvarHorarios) { return }
-
-    try {
-        [void][IO.Directory]::CreateDirectory((Split-Path $ArquivoHorarios))
-        $linhas = foreach ($nome in $script:HorariosSalvos.Keys) {
-            (@($nome) + @($script:HorariosSalvos[$nome] | ForEach-Object { $_.ToString('o') })) -join '|'
-        }
-        # Grava em um arquivo temporário e troca: uma falha no meio não corrompe o arquivo.
-        # [NullString]::Value, e não $null, que o PowerShell passaria como texto vazio.
-        $temporario = "$ArquivoHorarios.tmp"
-        [IO.File]::WriteAllLines($temporario, [string[]]@($linhas))
-        if (Test-Path -LiteralPath $ArquivoHorarios) { [IO.File]::Replace($temporario, $ArquivoHorarios, [NullString]::Value) }
-        else { [IO.File]::Move($temporario, $ArquivoHorarios) }
-    }
-    catch {
-        Write-Mensagem "Não foi possível salvar os horários em $ArquivoHorarios`: $($_.Exception.Message)"
-    }
-}
-
-# Horários salvos de uma máquina, ou nada.
-function Get-HorariosSalvos {
-    param([string]$Nome)
-
-    Initialize-Horarios
-    $script:HorariosSalvos[$Nome]
-}
-
-# Salva os horários de uma máquina; sem horários, apaga o registro dela.
-function Set-HorariosSalvos {
-    param([string]$Nome, $Horarios)
-
-    Initialize-Horarios
-    if ($Horarios) { $script:HorariosSalvos[$Nome] = @($Horarios) }
-    elseif ($script:HorariosSalvos.ContainsKey($Nome)) { $script:HorariosSalvos.Remove($Nome) }
-    else { return }
-    Save-ArquivoHorarios
-}
-
-# Atualiza o estado de uma máquina na fase por tempo, pela hora atual.
-function Update-EstadoPorTempo {
-    param($Maquina)
-
-    $agora = Get-Agora
-    $estado = $script:Fonte.Estados[-1]
-    for ($i = 0; $i -lt @($EstadosPorTempo).Count; $i++) {
-        if ($agora -ge $Maquina.Horarios[$i]) { $estado = $EstadosPorTempo[$i].Nome }
-    }
-
-    if ($estado -ne $Maquina.Estado) {
-        $Maquina.Estado = $estado
-        $Maquina.Posicao = [array]::IndexOf(@(Get-EstadosPossiveis), $estado)
-        Write-Evento $Maquina $estado
-    }
-
-    if ($Maquina.Posicao -eq $Maquina.Total - 1) {
-        $Maquina.Situacao = 'Concluida'
-    }
-}
-
-# Começa a fase por tempo: salva os horários e libera a fonte (no -Demo, a thread).
-function Start-FasePorTempo {
-    param($Maquina)
-
-    $Maquina.Horarios = @(New-HorariosPorTempo (Get-Agora))
-    Set-HorariosSalvos $Maquina.Nome $Maquina.Horarios
-    Stop-Monitoramento $Maquina
-    $Maquina.Fase = 'Tempo'
-    Update-EstadoPorTempo $Maquina
-}
-
-# Retoma a fase por tempo de uma máquina com horários salvos, sem consultar a
-# fonte. Devolve $true se retomou.
-function Resume-FasePorTempo {
-    param($Maquina)
-
-    $horarios = Get-HorariosSalvos $Maquina.Nome
-    if (-not $horarios) { return $false }
-
-    $Maquina.Horarios = @($horarios)
-    $Maquina.Fase = 'Tempo'
-    Write-Evento $Maquina 'Retomando pelos horários salvos'
-    Update-EstadoPorTempo $Maquina
-    return $true
-}
-
-# Consulta a máquina. No último estado da fonte, passa aos estados por tempo;
-# em falha, interrompe o acompanhamento.
+# Consulta a máquina. No último estado da fonte, ela é concluída; nesse
+# caso e em falha, o acompanhamento é encerrado.
 function Update-Maquina {
     param($Maquina)
-
-    # Na fase por tempo, a fonte já não é consultada
-    if ($Maquina.Fase -eq 'Tempo') {
-        Update-EstadoPorTempo $Maquina
-        return
-    }
 
     try { $estado = [string](& $script:Fonte.Consultar ([string]$Maquina.Conexao)) }
     catch {
@@ -699,15 +562,15 @@ function Update-Maquina {
         Write-Evento $Maquina $estado
     }
 
-    # No último estado da fonte, começam os estados por tempo
     if ($estado -eq $script:Fonte.Estados[-1]) {
-        Start-FasePorTempo $Maquina
+        $Maquina.Situacao = 'Concluida'
+        Stop-Monitoramento $Maquina
     }
 }
 
 # Textos de todos os estados possíveis, em ordem.
 function Get-EstadosPossiveis {
-    @($script:Fonte.Estados) + @($EstadosPorTempo | ForEach-Object { $_.Nome })
+    $script:Fonte.Estados
 }
 
 function Update-Monitoramento {
@@ -1019,10 +882,6 @@ function Invoke-Monitor {
             if ($nome -and $incluidos.Add($nome)) { Add-Maquina $nome }
         }
         Show-Interface
-        # Concluídas ao fechar a janela: os horários já não são necessários
-        foreach ($maquina in @($script:Monitoradas | Where-Object Situacao -eq 'Concluida')) {
-            Set-HorariosSalvos $maquina.Nome $null
-        }
         return 0
     }
     catch {
