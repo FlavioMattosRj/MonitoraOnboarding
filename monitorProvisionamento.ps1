@@ -10,6 +10,11 @@
     computador atual: o gpupdate /force, quando ele chega a "Entra ID OK", e o
     pedido de sincronização, no primeiro dos dois últimos estados que aparecer.
 
+    Na primeira vez que uma máquina aparece em "ATRIBUA ao usuario p/ ENTREGA" e
+    em "Equipamento OK", um aviso de voz diz o final do hostname pelo alfabeto
+    fonético. Requer uma voz em português do Brasil instalada no Windows. Com
+    -Silencio, não há avisos de voz.
+
     Códigos de saída:
       0  sucesso
       1  falha na sincronização ou ao abrir a janela
@@ -26,6 +31,8 @@
     Executa, em segundo plano, o gpupdate e a sincronização do computador atual
     conforme o estado dele. Sem este parâmetro, o monitor só acompanha. Com
     -Demo, os estados são simulados, mas as ações são reais.
+.PARAMETER Silencio
+    Não fala os avisos de voz. O resto funciona do mesmo modo.
 .PARAMETER Maquinas
     Outros hostnames a acompanhar, separados por vírgula. O computador atual é
     sempre o primeiro da lista.
@@ -56,6 +63,7 @@ param(
     [switch]$Sync,
     [switch]$Demo,
     [switch]$TomeAcao,
+    [switch]$Silencio,
     [string[]]$Maquinas,
     [Alias('Help')]
     [switch]$Ajuda
@@ -127,6 +135,38 @@ $script:Fonte = $null
 $ArquivoMaquinas = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'MonitorProvisionamento\maquinas.txt' }
 $script:SalvarLista = [bool]$ArquivoMaquinas
 
+# ----- Avisos de voz: configuração -----
+
+# Mensagem falada na primeira vez que cada máquina aparece no estado. {0} é a
+# descrição do final do hostname (Get-DescricaoFinal). Os estados devem ter a
+# mesma grafia de Get-EstadosFonteProducao.
+$AvisosVoz = @{
+    'ATRIBUA ao usuario p/ ENTREGA' = 'O computador final {0} está pronto para atribuição ao usuário e entrega'
+    'Equipamento OK'                = 'O computador final {0} está pronto'
+}
+
+# Alfabeto fonético internacional (OTAN/ICAO), com as palavras em inglês, como
+# na convenção, mesmo com a voz em português. Os números são ditos em português;
+# "uno" e "meia" evitam confusão no áudio.
+$AlfabetoFonetico = @{
+    A = 'Alfa';     B = 'Bravo';    C = 'Charlie';  D = 'Delta';   E = 'Echo';     F = 'Foxtrot'
+    G = 'Golf';     H = 'Hotel';    I = 'India';    J = 'Juliett'; K = 'Kilo';     L = 'Lima'
+    M = 'Mike';     N = 'November'; O = 'Oscar';    P = 'Papa';    Q = 'Quebec';   R = 'Romeo'
+    S = 'Sierra';   T = 'Tango';    U = 'Uniform';  V = 'Victor';  W = 'Whiskey';  X = 'X-ray'
+    Y = 'Yankee';   Z = 'Zulu'
+    '0' = 'zero';   '1' = 'uno';  '2' = 'dois';  '3' = 'três';   '4' = 'quatro'
+    '5' = 'cinco';  '6' = 'meia'; '7' = 'sete';  '8' = 'oito';   '9' = 'nove'
+}
+
+# Pausas na fala, em milissegundos: antes da descrição, ou seja, depois da
+# palavra "final", e depois de cada letra ou número dela. Zero retira a pausa.
+$PausaAposFinalMs = 400
+$PausaAposLetraMs = 250
+
+# Sintetizador de voz, criado no primeiro aviso; desligado se não houver voz
+$script:Voz = $null
+$script:Falar = $true
+
 # Única saída de mensagens do script. Sem console, escrever na tela pode gerar
 # exceção; nesse caso a mensagem é descartada e a execução continua.
 function Write-Mensagem {
@@ -148,6 +188,8 @@ function Show-Ajuda {
     Write-Mensagem '  -TomeAcao'
     Write-Mensagem '           Executa o gpupdate e a sincronização neste computador,'
     Write-Mensagem '           conforme o estado dele. Também vale com -Demo.'
+    Write-Mensagem '  -Silencio'
+    Write-Mensagem '           Não fala os avisos de voz.'
     Write-Mensagem '  -Sync    Pede a sincronização com Empresa/Escola (MDM).'
     Write-Mensagem '  -Ajuda   Mostra esta ajuda. Também aceita -Help.'
     Write-Mensagem
@@ -548,6 +590,7 @@ function Add-Maquina {
         Total    = @(Get-EstadosPossiveis).Count
         Situacao = 'Ativa'    # Ativa, Concluida ou Falha
         Conexao  = $null      # texto devolvido por Iniciar; vazio = sem conexão
+        Avisados = @()        # estados já avisados por voz (Update-Avisos)
     }
     $script:Monitoradas += $maquina
     Save-ListaMaquinas
@@ -711,6 +754,80 @@ function Stop-Acoes {
         $acao.Runspace.Dispose()
     }
     $script:Acoes.Clear()
+}
+
+# ----- Avisos de voz -----
+
+# Descreve os três últimos caracteres do hostname, uma palavra para cada, pelo
+# alfabeto fonético. Hífens e sublinhados não contam: PC-01 vira "Charlie zero uno".
+function Get-DescricaoFinal {
+    param([string]$Nome)
+
+    $caracteres = @(($Nome.ToUpperInvariant() -replace '[^A-Z0-9]').ToCharArray() | Select-Object -Last 3)
+    @($caracteres | ForEach-Object { $AlfabetoFonetico["$_"] }) -join ' '
+}
+
+# Monta a fala em SSML, o formato que permite pausas: a mensagem de $AvisosVoz
+# com a descrição no lugar de {0}, mais as pausas configuradas.
+function Get-SsmlAviso {
+    param([string]$Mensagem, [string]$Descricao)
+
+    $palavras = foreach ($palavra in -split $Descricao) { "$palavra<break time=`"$($PausaAposLetraMs)ms`"/>" }
+    $trecho = "<break time=`"$($PausaAposFinalMs)ms`"/>" + ($palavras -join ' ')
+    '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="pt-BR">' +
+        ([Security.SecurityElement]::Escape($Mensagem) -f $trecho) + '</speak>'
+}
+
+# Fala o texto, em SSML, com a primeira voz em português do Brasil, sem esperar o fim.
+# Falas seguidas entram em fila. Uma falha é avisada uma vez e desliga a voz.
+function Start-Fala {
+    param([string]$Ssml)
+
+    if (-not $script:Falar) { return }
+    try {
+        if (-not $script:Voz) {
+            Add-Type -AssemblyName System.Speech -ErrorAction Stop
+            $script:Voz = [Speech.Synthesis.SpeechSynthesizer]::new()
+            $brasileira = $script:Voz.GetInstalledVoices() |
+                Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -eq 'pt-BR' } | Select-Object -First 1
+            if (-not $brasileira) { throw 'nenhuma voz em português do Brasil está instalada.' }
+            $script:Voz.SelectVoice($brasileira.VoiceInfo.Name)
+            $script:Voz.Volume = 100
+        }
+        [void]$script:Voz.SpeakSsmlAsync($Ssml)
+    }
+    catch {
+        $script:Falar = $false
+        Write-Mensagem "Os avisos de voz não serão falados: $($_.Exception.Message)"
+    }
+}
+
+# Avisa por voz as máquinas que aparecem pela primeira vez em um dos estados de
+# $AvisosVoz. Cada aviso ocorre uma vez por máquina e por execução. Com
+# -Silencio, não faz nada.
+function Update-Avisos {
+    if ($Silencio) { return }
+
+    foreach ($maquina in @($script:Monitoradas)) {
+        $estado = $maquina.Estado
+        if (-not $AvisosVoz.ContainsKey($estado) -or $estado -in $maquina.Avisados) { continue }
+        $maquina.Avisados += $estado
+        $descricao = Get-DescricaoFinal $maquina.Nome
+        Write-Evento $maquina "Aviso de voz: $($AvisosVoz[$estado] -f $descricao)"
+        Start-Fala (Get-SsmlAviso $AvisosVoz[$estado] $descricao)
+    }
+}
+
+# Interrompe as falas e libera o sintetizador, ao fechar o programa.
+function Stop-Avisos {
+    if (-not $script:Voz) { return }
+
+    try {
+        $script:Voz.SpeakAsyncCancelAll()
+        $script:Voz.Dispose()
+    }
+    catch { Write-Mensagem "Falha ao encerrar a voz: $($_.Exception.Message)" }
+    $script:Voz = $null
 }
 
 # ----- Interface: usa só as funções e os dados do monitoramento -----
@@ -965,6 +1082,7 @@ function Show-Interface {
             Add-Maquina $nome
             Update-Tela $tela
             $janela.FindName('Rolagem').ScrollToEnd()    # mostra a linha nova
+            Update-Avisos
         }
     })
     $tela.Limpar.Add_Click({
@@ -993,8 +1111,12 @@ function Show-Interface {
     $relogio.Add_Tick({
         Update-Monitoramento
         Update-Tela $tela
+        Update-Avisos
         Update-Acoes
     })
+
+    # Para os estados já encontrados ao abrir, sem esperar a primeira consulta
+    $janela.Add_ContentRendered({ Update-Avisos })
 
     Update-Tela $tela
     $relogio.Start()
@@ -1026,6 +1148,7 @@ function Invoke-Monitor {
     finally {
         # Executado também em caso de erro ou Ctrl+C
         Stop-Acoes
+        Stop-Avisos
         foreach ($maquina in $script:Monitoradas) { Stop-Monitoramento $maquina }
     }
 }

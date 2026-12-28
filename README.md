@@ -22,6 +22,7 @@ Scripts em PowerShell 5 para acompanhar o onboarding de máquinas em Microsoft 3
 | `-Sync` | Pede a sincronização com Empresa/Escola (MDM) e aguarda o término. |
 | `-Demo` | Abre a janela do monitor com um onboarding simulado do computador atual. Outras máquinas podem ser incluídas pelo botão **+**. Não consulta nem altera a máquina, a não ser com `-TomeAcao`. |
 | `-TomeAcao` | Executa o `gpupdate` e a sincronização no computador atual, conforme o estado dele. Sem esta opção, o monitor só acompanha. Veja [Ações de apoio à sincronização](#ações-de-apoio-à-sincronização). |
+| `-Silencio` | Não fala os [avisos de voz](#avisos-de-voz). |
 | `-Maquinas PC-01,PC-02` | Já começa também com estas máquinas. O computador atual é sempre o primeiro. |
 
 Maiúsculas e minúsculas são equivalentes. Se `-Demo` e `-Sync` forem usados juntos, só a simulação é executada. `-Maquinas` e `-TomeAcao` não podem ser usados com `-Sync`.
@@ -59,6 +60,24 @@ Só são executadas com `-TomeAcao`, e só no computador atual: as outras máqui
 
 > **Atenção:** com o mock ou com `-Demo`, só os estados são simulados. As ações de `-TomeAcao` são reais.
 
+### Avisos de voz
+
+Nos dois scripts, com qualquer fonte e sem depender de `-TomeAcao`, um aviso é falado na primeira vez que cada máquina aparece em um destes estados:
+
+| Estado | Mensagem |
+|---|---|
+| ATRIBUA ao usuario p/ ENTREGA | "O computador final *(descrição)* está pronto para atribuição ao usuário e entrega" |
+| Equipamento OK | "O computador final *(descrição)* está pronto" |
+
+- **Sem voz:** com `-Silencio`, nada é falado, e o texto dos avisos também não aparece no console.
+- **Descrição:** os três últimos caracteres do hostname, cada um pelo alfabeto fonético internacional, com as letras em inglês (Alfa, Bravo, Charlie...) e os números em português. `NB-0A7` vira "zero Alfa sete". Hífens e sublinhados não contam. No número 1 é dito "uno" e no 6, "meia".
+- **Pausas:** 400 ms depois da palavra "final" (`$PausaAposFinalMs`) e 250 ms depois de cada letra ou número (`$PausaAposLetraMs`).
+- **Uma vez por execução:** ao reabrir o programa, as máquinas que já estão nesses estados são avisadas de novo.
+- **Voz:** a primeira em português do Brasil instalada no Windows. Sem ela, o programa avisa no console e continua sem falar. O texto de cada aviso também é escrito no console.
+- **Várias máquinas:** as falas entram em fila. Fechar a janela interrompe as que faltam.
+
+As mensagens e o alfabeto ficam em `$AvisosVoz` e `$AlfabetoFonetico`, no início de cada script.
+
 ### Códigos de saída
 
 | Código | Significado |
@@ -77,7 +96,7 @@ Versão simplificada do monitor, para rodar na própria máquina sendo provision
 .\AgenteProvisionamento.ps1 [opções]
 ```
 
-Aceita as mesmas opções `-Demo`, `-TomeAcao`, `-Sync` e `-Ajuda` do monitor. Qualquer outra opção é recusada com o código de saída 2. Sem `-Demo`, o agente usa a fonte de produção, por enquanto com a mesma função mock do monitor (ver [Organização do código](#organização-do-código)).
+Aceita as mesmas opções `-Demo`, `-TomeAcao`, `-Silencio`, `-Sync` e `-Ajuda` do monitor. Qualquer outra opção é recusada com o código de saída 2. Sem `-Demo`, o agente usa a fonte de produção, por enquanto com a mesma função mock do monitor (ver [Organização do código](#organização-do-código)).
 
 > **Atenção:** com o mock ou com `-Demo`, só os estados são simulados. As ações de `-TomeAcao` são reais.
 
@@ -90,7 +109,7 @@ Se houver console, cada mudança de estado também é escrita nele, com o hostna
 
 ### Comportamento até o fim do provisionamento
 
-- **Volta após reinicializar:** ao abrir, o agente se registra para abrir sozinho no logon do usuário atual (chave `Run` em `HKCU`, sem exigir administrador), com as mesmas opções `-Demo` e `-TomeAcao`. Após um reboot, ele consulta a fonte de novo; com `-TomeAcao`, a ação do estado encontrado é executada de novo.
+- **Volta após reinicializar:** ao abrir, o agente se registra para abrir sozinho no logon do usuário atual (chave `Run` em `HKCU`, sem exigir administrador), com as mesmas opções `-Demo`, `-TomeAcao` e `-Silencio`. Após um reboot, ele consulta a fonte de novo; com `-TomeAcao`, a ação do estado encontrado é executada de novo.
 - **Encerramento:** fechar a janela no último estado remove esse registro. Fechada antes disso, ela volta no próximo logon.
 - **Sem bloqueio de tela:** a cada 60 segundos, enquanto a janela estiver aberta, o agente move o mouse 1 pixel para a esquerda e o devolve à posição original. O movimento conta como atividade para o Windows e adia o bloqueio por inatividade.
 - **Ações de apoio à sincronização:** só com `-TomeAcao`, nas mesmas condições do monitor (ver [Ações de apoio à sincronização](#ações-de-apoio-à-sincronização)). Rodam em segundo plano: "Entra ID OK" não gera nenhuma espera, e os estados continuam sendo consultados. Sem `-TomeAcao`, o agente só acompanha.

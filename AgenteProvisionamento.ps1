@@ -19,6 +19,11 @@
         registro é removido quando a janela é fechada no último estado;
       - evita o bloqueio de tela, movendo o mouse 1 pixel a cada 60 segundos.
 
+    Na primeira vez que uma máquina aparece em "ATRIBUA ao usuario p/ ENTREGA" e
+    em "Equipamento OK", um aviso de voz diz o final do hostname pelo alfabeto
+    fonético. Requer uma voz em português do Brasil instalada no Windows. Com
+    -Silencio, não há avisos de voz.
+
     Códigos de saída:
       0  sucesso
       1  falha na sincronização ou ao abrir a janela
@@ -34,6 +39,8 @@
     Executa o gpupdate e a sincronização desta máquina conforme o estado dela.
     Sem este parâmetro, o agente só acompanha. Com -Demo, os estados são
     simulados, mas as ações são reais.
+.PARAMETER Silencio
+    Não fala os avisos de voz. O resto funciona do mesmo modo.
 .PARAMETER Ajuda
     Mostra as opções do script. Também aceita -Help.
 .EXAMPLE
@@ -51,6 +58,7 @@ param(
     [switch]$Sync,
     [switch]$Demo,
     [switch]$TomeAcao,
+    [switch]$Silencio,
     [Alias('Help')]
     [switch]$Ajuda
 )
@@ -138,6 +146,38 @@ $script:Fonte = $null
 # Desligado se o Windows não aceitar as notificações do agente
 $script:Notificar = $true
 
+# ----- Avisos de voz: configuração -----
+
+# Mensagem falada na primeira vez que cada máquina aparece no estado. {0} é a
+# descrição do final do hostname (Get-DescricaoFinal). Os estados devem ter a
+# mesma grafia de Get-EstadosFonteProducao.
+$AvisosVoz = @{
+    'ATRIBUA ao usuario p/ ENTREGA' = 'O computador final {0} está pronto para atribuição ao usuário e entrega'
+    'Equipamento OK'                = 'O computador final {0} está pronto'
+}
+
+# Alfabeto fonético internacional (OTAN/ICAO), com as palavras em inglês, como
+# na convenção, mesmo com a voz em português. Os números são ditos em português;
+# "uno" e "meia" evitam confusão no áudio.
+$AlfabetoFonetico = @{
+    A = 'Alfa';     B = 'Bravo';    C = 'Charlie';  D = 'Delta';   E = 'Echo';     F = 'Foxtrot'
+    G = 'Golf';     H = 'Hotel';    I = 'India';    J = 'Juliett'; K = 'Kilo';     L = 'Lima'
+    M = 'Mike';     N = 'November'; O = 'Oscar';    P = 'Papa';    Q = 'Quebec';   R = 'Romeo'
+    S = 'Sierra';   T = 'Tango';    U = 'Uniform';  V = 'Victor';  W = 'Whiskey';  X = 'X-ray'
+    Y = 'Yankee';   Z = 'Zulu'
+    '0' = 'zero';   '1' = 'uno';  '2' = 'dois';  '3' = 'três';   '4' = 'quatro'
+    '5' = 'cinco';  '6' = 'meia'; '7' = 'sete';  '8' = 'oito';   '9' = 'nove'
+}
+
+# Pausas na fala, em milissegundos: antes da descrição, ou seja, depois da
+# palavra "final", e depois de cada letra ou número dela. Zero retira a pausa.
+$PausaAposFinalMs = 400
+$PausaAposLetraMs = 250
+
+# Sintetizador de voz, criado no primeiro aviso; desligado se não houver voz
+$script:Voz = $null
+$script:Falar = $true
+
 # Única saída de mensagens do script. Sem console, escrever na tela pode gerar
 # exceção; nesse caso a mensagem é descartada e a execução continua.
 function Write-Mensagem {
@@ -157,6 +197,8 @@ function Show-Ajuda {
     Write-Mensagem '  -TomeAcao'
     Write-Mensagem '           Executa o gpupdate e a sincronização nesta máquina,'
     Write-Mensagem '           conforme o estado dela. Também vale com -Demo.'
+    Write-Mensagem '  -Silencio'
+    Write-Mensagem '           Não fala os avisos de voz.'
     Write-Mensagem '  -Sync    Pede a sincronização com Empresa/Escola (MDM).'
     Write-Mensagem '  -Ajuda   Mostra esta ajuda. Também aceita -Help.'
     Write-Mensagem
@@ -256,13 +298,14 @@ function Invoke-Sincronizacao {
 # ----- Sistema: início automático e bloqueio de tela -----
 
 # Faz o agente abrir sozinho a cada logon do usuário atual, com a mesma fonte
-# e as mesmas ações (-Demo e -TomeAcao, se for o caso). Não exige administrador. Uma falha só é avisada: o
+# e as mesmas ações (-Demo, -TomeAcao e -Silencio, se for o caso). Não exige administrador. Uma falha só é avisada: o
 # acompanhamento continua.
 function Register-InicioAutomatico {
     $powershell = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $comando = '"{0}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}"' -f $powershell, $PSCommandPath
     if ($Demo) { $comando += ' -Demo' }
     if ($TomeAcao) { $comando += ' -TomeAcao' }
+    if ($Silencio) { $comando += ' -Silencio' }
     try {
         if (-not (Test-Path $ChaveInicioAutomatico)) { [void](New-Item $ChaveInicioAutomatico -Force) }
         Set-ItemProperty -Path $ChaveInicioAutomatico -Name $NomeInicioAutomatico -Value $comando
@@ -611,6 +654,7 @@ function Start-Acompanhamento {
         Total    = @(Get-EstadosPossiveis).Count
         Situacao = 'Ativa'    # Ativa, Concluida ou Falha
         Conexao  = $null      # texto devolvido por Iniciar; vazio = sem conexão
+        Avisados = @()        # estados já avisados por voz (Update-Avisos)
     }
 
     try { $script:Maquina.Conexao = [string](& $script:Fonte.Iniciar $script:Maquina.Nome) }
@@ -746,6 +790,80 @@ function Stop-Acoes {
     $script:Acoes.Clear()
 }
 
+# ----- Avisos de voz -----
+
+# Descreve os três últimos caracteres do hostname, uma palavra para cada, pelo
+# alfabeto fonético. Hífens e sublinhados não contam: PC-01 vira "Charlie zero uno".
+function Get-DescricaoFinal {
+    param([string]$Nome)
+
+    $caracteres = @(($Nome.ToUpperInvariant() -replace '[^A-Z0-9]').ToCharArray() | Select-Object -Last 3)
+    @($caracteres | ForEach-Object { $AlfabetoFonetico["$_"] }) -join ' '
+}
+
+# Monta a fala em SSML, o formato que permite pausas: a mensagem de $AvisosVoz
+# com a descrição no lugar de {0}, mais as pausas configuradas.
+function Get-SsmlAviso {
+    param([string]$Mensagem, [string]$Descricao)
+
+    $palavras = foreach ($palavra in -split $Descricao) { "$palavra<break time=`"$($PausaAposLetraMs)ms`"/>" }
+    $trecho = "<break time=`"$($PausaAposFinalMs)ms`"/>" + ($palavras -join ' ')
+    '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="pt-BR">' +
+        ([Security.SecurityElement]::Escape($Mensagem) -f $trecho) + '</speak>'
+}
+
+# Fala o texto, em SSML, com a primeira voz em português do Brasil, sem esperar o fim.
+# Falas seguidas entram em fila. Uma falha é avisada uma vez e desliga a voz.
+function Start-Fala {
+    param([string]$Ssml)
+
+    if (-not $script:Falar) { return }
+    try {
+        if (-not $script:Voz) {
+            Add-Type -AssemblyName System.Speech -ErrorAction Stop
+            $script:Voz = [Speech.Synthesis.SpeechSynthesizer]::new()
+            $brasileira = $script:Voz.GetInstalledVoices() |
+                Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -eq 'pt-BR' } | Select-Object -First 1
+            if (-not $brasileira) { throw 'nenhuma voz em português do Brasil está instalada.' }
+            $script:Voz.SelectVoice($brasileira.VoiceInfo.Name)
+            $script:Voz.Volume = 100
+        }
+        [void]$script:Voz.SpeakSsmlAsync($Ssml)
+    }
+    catch {
+        $script:Falar = $false
+        Write-Mensagem "Os avisos de voz não serão falados: $($_.Exception.Message)"
+    }
+}
+
+# Avisa por voz as máquinas que aparecem pela primeira vez em um dos estados de
+# $AvisosVoz. Cada aviso ocorre uma vez por máquina e por execução. Com
+# -Silencio, não faz nada.
+function Update-Avisos {
+    if ($Silencio) { return }
+
+    foreach ($maquina in @($script:Maquina)) {
+        $estado = $maquina.Estado
+        if (-not $AvisosVoz.ContainsKey($estado) -or $estado -in $maquina.Avisados) { continue }
+        $maquina.Avisados += $estado
+        $descricao = Get-DescricaoFinal $maquina.Nome
+        Write-Evento $maquina "Aviso de voz: $($AvisosVoz[$estado] -f $descricao)"
+        Start-Fala (Get-SsmlAviso $AvisosVoz[$estado] $descricao)
+    }
+}
+
+# Interrompe as falas e libera o sintetizador, ao fechar o programa.
+function Stop-Avisos {
+    if (-not $script:Voz) { return }
+
+    try {
+        $script:Voz.SpeakAsyncCancelAll()
+        $script:Voz.Dispose()
+    }
+    catch { Write-Mensagem "Falha ao encerrar a voz: $($_.Exception.Message)" }
+    $script:Voz = $null
+}
+
 # ----- Interface: usa só as funções e os dados do monitoramento -----
 
 # Cor do vermelho (primeiro estado) ao verde (último), passando pelo amarelo.
@@ -824,6 +942,7 @@ function Show-Interface {
     $relogio.Add_Tick({
         Update-Monitoramento
         Update-Tela $tela
+        Update-Avisos
         Update-Acoes
     })
 
@@ -832,7 +951,7 @@ function Show-Interface {
     $antiBloqueio.Add_Tick({ Invoke-MovimentoMouse })
 
     # Para o estado já encontrado ao abrir, sem esperar a primeira consulta
-    $janela.Add_ContentRendered({ Update-Acoes })
+    $janela.Add_ContentRendered({ Update-Avisos; Update-Acoes })
 
     Update-Tela $tela
     $relogio.Start()
@@ -870,6 +989,7 @@ function Invoke-Agente {
     finally {
         # Executado também em caso de erro ou Ctrl+C
         Stop-Acoes
+        Stop-Avisos
         if ($script:Maquina) { Stop-Monitoramento $script:Maquina }
     }
 }
