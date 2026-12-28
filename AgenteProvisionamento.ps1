@@ -5,8 +5,14 @@
 .DESCRIPTION
     Versão simplificada do monitor, feita para rodar na própria máquina sendo
     provisionada. Mostra uma janela com o estado atual desta máquina. Requer o
-    Windows PowerShell 5.1. Sem parâmetros, acompanha o onboarding real (fonte
-    de produção, ainda não implementada); com -Demo, um onboarding simulado.
+    Windows PowerShell 5.1. Sem parâmetros, usa a fonte de produção, que por
+    enquanto consulta uma função mock; com -Demo, um onboarding simulado.
+
+    Com -TomeAcao, e só com ele, executa também as ações de apoio à
+    sincronização, em segundo plano: o gpupdate /force, ao chegar a "Entra ID
+    OK", e o pedido de sincronização com o Intune, no primeiro dos dois últimos
+    estados que aparecer. O início e o fim de cada uma aparecem no console e nas
+    notificações do Windows.
 
     Enquanto o provisionamento não termina, o agente:
       - volta sozinho a cada logon do usuário atual (chave Run do HKCU); o
@@ -16,18 +22,24 @@
     Códigos de saída:
       0  sucesso
       1  falha na sincronização ou ao abrir a janela
-      2  parâmetro desconhecido
+      2  parâmetro desconhecido ou combinação inválida
       3  nenhuma inscrição em MDM foi encontrada
       4  versão do PowerShell não suportada
 .PARAMETER Sync
     Pede a sincronização com Empresa/Escola (MDM) e aguarda o término.
 .PARAMETER Demo
     Abre a janela com um onboarding simulado (fonte de demonstração). Não
-    consulta nem altera a máquina e tem precedência sobre -Sync.
+    consulta a máquina e tem precedência sobre -Sync.
+.PARAMETER TomeAcao
+    Executa o gpupdate e a sincronização desta máquina conforme o estado dela.
+    Sem este parâmetro, o agente só acompanha. Com -Demo, os estados são
+    simulados, mas as ações são reais.
 .PARAMETER Ajuda
     Mostra as opções do script. Também aceita -Help.
 .EXAMPLE
     .\AgenteProvisionamento.ps1
+.EXAMPLE
+    .\AgenteProvisionamento.ps1 -TomeAcao
 .EXAMPLE
     .\AgenteProvisionamento.ps1 -Sync
 #>
@@ -38,6 +50,7 @@
 param(
     [switch]$Sync,
     [switch]$Demo,
+    [switch]$TomeAcao,
     [Alias('Help')]
     [switch]$Ajuda
 )
@@ -50,29 +63,37 @@ $IntervaloConsultaSegundos = 2
 # A fonte informa os estados do onboarding de cada máquina. O resto do
 # programa só a conhece por esta configuração: o programa principal escolhe
 # uma fonte pelo nome e a entrega ao monitoramento (Get-FonteOnboarding).
+#
+# Toda a comunicação com a fonte é por texto: as funções recebem e devolvem
+# só strings, e o monitoramento converte para texto tudo o que recebe dela. O
+# que a fonte precisar guardar entre as chamadas (no Demo, a thread do
+# simulador de cada máquina) fica dentro dela, identificado pelo texto da
+# conexão.
+#
 # Cada fonte é uma tabela com:
-#   Estados    enumera os nomes dos estados, em ordem. O último encerra a
-#              parte da fonte; depois dele vêm os estados por tempo
-#              ($EstadosPorTempo). Executado uma vez, ao escolher a fonte.
-#   Iniciar    recebe o hostname, começa a acompanhá-lo e devolve uma
-#              "conexão", de formato livre, usada pelas outras duas funções
-#   Consultar  recebe a conexão e devolve o nome do estado atual, um dos de
-#              Estados. Deve ser rápida: roda na thread da janela. Gera uma
-#              exceção em caso de falha.
-#   Encerrar   recebe a conexão e libera os recursos dela. Não é chamada se
-#              a conexão for $null.
+#   Estados    enumera os nomes dos estados, em ordem. No último, a máquina é
+#              concluída e deixa de ser consultada. Executado uma vez, ao
+#              escolher a fonte.
+#   Iniciar    recebe o hostname, começa a acompanhá-lo e devolve o texto da
+#              "conexão", que identifica esse acompanhamento nas outras duas
+#              funções. Pode ser o próprio hostname.
+#   Consultar  recebe o texto da conexão e devolve o nome do estado atual, um
+#              dos de Estados. Deve ser rápida: roda na thread da janela. Gera
+#              uma exceção em caso de falha.
+#   Encerrar   recebe o texto da conexão e libera o que a fonte guardou para
+#              ela. Não é chamada se a conexão for vazia.
 $FontesOnboarding = @{
     # Demonstração: o simulador (seção "Fonte de demonstração"). Percorre os
-    # estados do onboarding híbrido no Microsoft 365, do AD ao Defender,
-    # avançando sozinho, em tempo aleatório.
+    # mesmos estados da fonte de produção, em ordem, avançando sozinho, em
+    # tempo aleatório.
     Demo     = @{
-        Estados   = { 'Active Directory OK'; 'Entra ID OK'; 'Intune OK'; 'Defender OK' }
-        Iniciar   = { param($Nome) Start-Simulador }
-        Consultar = { param($Conexao) Get-EstadoOnboarding $Conexao }
-        Encerrar  = { param($Conexao) Stop-Simulador $Conexao }
+        Estados   = { Get-EstadosFonteProducao }
+        Iniciar   = { param($Nome) Start-FonteDemo $Nome }
+        Consultar = { param($Conexao) Get-EstadoFonteDemo $Conexao }
+        Encerrar  = { param($Conexao) Stop-FonteDemo $Conexao }
     }
-    # Produção: o onboarding real, ainda não implementado (seção "Fonte de
-    # produção")
+    # Produção: o onboarding real, por enquanto com uma função mock no lugar da
+    # consulta (seção "Fonte de produção")
     Producao = @{
         Estados   = { Get-EstadosFonteProducao }
         Iniciar   = { param($Nome) Start-FonteProducao $Nome }
@@ -84,23 +105,24 @@ $FontesOnboarding = @{
 # Fonte usada sem -Demo: a de produção. -Demo usa a de demonstração.
 $FontePadrao = 'Producao'
 
-# ----- Estados do onboarding -----
+# ----- Ações de apoio à sincronização: configuração -----
 
-# Depois do último estado da fonte, vêm estes, alcançados só pela passagem
-# do tempo, nesta ordem. Segundos: espera a partir da chegada ao estado anterior;
-# com 15 e 20, "Equipamento OK" vem 35 segundos depois do último estado da
-# fonte.
-# Os horários são salvos e sobrevivem a reboot e hibernação (ver "Estados por
-# tempo", mais abaixo).
-$EstadosPorTempo = @(
-    @{ Nome = 'Aplicando Políticas'; Segundos = 15 }
-    @{ Nome = 'Equipamento OK';      Segundos = 20 }
-)
+# Estado em que -TomeAcao executa o gpupdate (ver Update-Acoes). Deve ser um dos
+# estados de Get-EstadosFonteProducao, com a mesma grafia.
+$EstadoGpupdate = 'Entra ID OK'
 
-# Estado que, percebido pela interface (Update-Acoes), faz o agente reaplicar
-# as políticas e sincronizar (Invoke-AcaoEntraID). Deve ser um dos estados da
-# fonte em uso; na de demonstração, "Entra ID OK".
-$EstadoAcaoEntraID = 'Entra ID OK'
+# Ações já disparadas nesta execução, pelo nome da função
+$script:Acoes = @{}
+
+# Nome de cada ação nas notificações
+$TitulosAcoes = @{
+    'Invoke-Gpupdate'      = 'políticas de grupo'
+    'Invoke-Sincronizacao' = 'sincronização com o Intune'
+}
+
+# Identificação do agente nas notificações do Windows
+$IdNotificacao = 'AgenteProvisionamento'
+$NomeNotificacao = 'Agente de Onboarding'
 
 # Intervalo do movimento do mouse que evita o bloqueio de tela
 $IntervaloAntiBloqueioSegundos = 60
@@ -113,30 +135,14 @@ $NomeInicioAutomatico = 'AgenteProvisionamento'
 $script:Maquina = $null
 $script:Fonte = $null
 
-# Horários das transições por tempo, salvos na área local do usuário. Fica
-# desligado se o arquivo existir mas não puder ser lido, para não sobrescrevê-lo.
-# A demonstração usa outro arquivo, para não se misturar ao onboarding real.
-$ArquivoHorarios = if ($env:LOCALAPPDATA) {
-    Join-Path $env:LOCALAPPDATA "AgenteProvisionamento\$(if ($Demo) { 'horarios-demo.txt' } else { 'horarios.txt' })"
-}
-$script:SalvarHorarios = [bool]$ArquivoHorarios
-$script:HorariosSalvos = $null
-
-# Durante a ação no Entra ID (Invoke-AcaoEntraID), a interface define
-# AoAguardar, chamado nas esperas para a janela continuar respondendo, e
-# EmAcao fica ligado para a janela não consultar o estado.
-$script:AoAguardar = $null
-$script:EmAcao = $false
-
-# Última mensagem escrita, usada para explicar uma sincronização sem sucesso
-$script:UltimaMensagem = ''
+# Desligado se o Windows não aceitar as notificações do agente
+$script:Notificar = $true
 
 # Única saída de mensagens do script. Sem console, escrever na tela pode gerar
 # exceção; nesse caso a mensagem é descartada e a execução continua.
 function Write-Mensagem {
     param([string]$Texto = '')
 
-    if ($Texto) { $script:UltimaMensagem = $Texto }
     try { Write-Host $Texto -ErrorAction Stop } catch { }
 }
 
@@ -148,11 +154,55 @@ function Show-Ajuda {
     Write-Mensagem
     Write-Mensagem 'Opções (maiúsculas e minúsculas são equivalentes):'
     Write-Mensagem '  -Demo    Abre a janela com um onboarding simulado desta máquina.'
+    Write-Mensagem '  -TomeAcao'
+    Write-Mensagem '           Executa o gpupdate e a sincronização nesta máquina,'
+    Write-Mensagem '           conforme o estado dela. Também vale com -Demo.'
     Write-Mensagem '  -Sync    Pede a sincronização com Empresa/Escola (MDM).'
     Write-Mensagem '  -Ajuda   Mostra esta ajuda. Também aceita -Help.'
     Write-Mensagem
     Write-Mensagem 'Sem opções, abre a janela com o onboarding real desta máquina.'
 }
+
+# Executa o gpupdate /force neste computador e só retorna quando ele termina.
+# Devolve o código de saída dele, ou 1 se não puder ser executado.
+function Invoke-Gpupdate {
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:windir 'System32\gpupdate.exe'), '/force')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    # O gpupdate escreve na página de código do console (OEM), não em UTF-8
+    $oem = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+    $info.StandardOutputEncoding = $oem
+    $info.StandardErrorEncoding = $oem
+
+    Write-Mensagem 'Executando o gpupdate /force...'
+    try {
+        $processo = [Diagnostics.Process]::Start($info)
+        # Se alguma política exigir logoff ou reinicialização, o gpupdate
+        # pergunta se pode fazê-lo; a resposta é não, para não travar à espera
+        $processo.StandardInput.WriteLine('N')
+        $processo.StandardInput.WriteLine('N')
+        $processo.StandardInput.Close()
+        $saida = $processo.StandardOutput.ReadToEndAsync()
+        $erros = $processo.StandardError.ReadToEndAsync()
+        # Em intervalos, e não direto no WaitForExit, para poder ser interrompida
+        while (-not $processo.HasExited) { Start-Sleep -Milliseconds 200 }
+        $processo.WaitForExit()
+
+        foreach ($linha in ($saida.Result + "`n" + $erros.Result) -split '\r?\n') {
+            if ($linha.Trim()) { Write-Mensagem "gpupdate: $($linha.Trim())" }
+        }
+        Write-Mensagem "O gpupdate terminou com o código $($processo.ExitCode)."
+        return $processo.ExitCode
+    }
+    catch {
+        Write-Mensagem "Falha ao executar o gpupdate: $($_.Exception.Message)"
+        return 1
+    }
+}
+
 # Pede a sincronização MDM e devolve o código de saída do script.
 function Invoke-Sincronizacao {
     # O PowerShell 7 não carrega as APIs do Windows usadas aqui
@@ -186,7 +236,7 @@ function Invoke-Sincronizacao {
                 Write-Mensagem "A sincronização não terminou em $TempoLimiteSyncSegundos segundos (estado: $($sessao.State))."
                 return 1
             }
-            Wait-Intervalo 500
+            Start-Sleep -Milliseconds 500
         }
 
         if ($sessao.ExtendedError) {
@@ -206,12 +256,13 @@ function Invoke-Sincronizacao {
 # ----- Sistema: início automático e bloqueio de tela -----
 
 # Faz o agente abrir sozinho a cada logon do usuário atual, com a mesma fonte
-# (-Demo, se for o caso). Não exige administrador. Uma falha só é avisada: o
+# e as mesmas ações (-Demo e -TomeAcao, se for o caso). Não exige administrador. Uma falha só é avisada: o
 # acompanhamento continua.
 function Register-InicioAutomatico {
     $powershell = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $comando = '"{0}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}"' -f $powershell, $PSCommandPath
     if ($Demo) { $comando += ' -Demo' }
+    if ($TomeAcao) { $comando += ' -TomeAcao' }
     try {
         if (-not (Test-Path $ChaveInicioAutomatico)) { [void](New-Item $ChaveInicioAutomatico -Force) }
         Set-ItemProperty -Path $ChaveInicioAutomatico -Name $NomeInicioAutomatico -Value $comando
@@ -328,71 +379,151 @@ function Stop-Simulador {
     $Simulador.Runspace.Dispose()
 }
 
-# ----- Fonte de produção (Producao): o onboarding real, a implementar -----
-#
-# Mesmo formato da fonte de demonstração (ver a configuração no início do
-# script). Enquanto não for implementada, informa só dois estados provisórios
-# e fica sempre no primeiro.
+# Simuladores em andamento, cada um identificado pelo texto da sua conexão.
+# Só a fonte de demonstração os conhece: o resto do programa recebe e passa
+# apenas esse texto (ver a configuração no início do script).
+$script:Simuladores = @{}
 
-# Devolve, em ordem, os nomes dos estados do onboarding real.
-function Get-EstadosFonteProducao {
-    # A implementar: devolver, do primeiro ao último, os nomes dos estados que
-    # Get-EstadoFonteProducao pode informar. Exemplo, no onboarding híbrido:
-    #   'Active Directory OK', 'Entra ID OK', 'Intune OK', 'Defender OK'
-    # O último encerra a parte da fonte e dá início aos estados por tempo. No
-    # agente, um deles deve ser $EstadoAcaoEntraID, que dispara o gpupdate e a
-    # sincronização.
+# Começa a simular o onboarding de uma máquina. Devolve o texto da conexão:
+# o próprio hostname.
+function Start-FonteDemo {
+    param([string]$Nome)
 
-    # Provisório, até a implementação:
-    'Não implementado'
-    'Ainda não implementado'
+    if ($script:Simuladores.ContainsKey($Nome)) { Stop-FonteDemo $Nome }
+    $script:Simuladores[$Nome] = Start-Simulador
+    $Nome
 }
 
-# Começa a acompanhar o onboarding de uma máquina e devolve a "conexão".
+# Devolve o nome do estado atual da simulação identificada pela conexão.
+function Get-EstadoFonteDemo {
+    param([string]$Conexao)
+
+    $simulador = $script:Simuladores[$Conexao]
+    if (-not $simulador) { throw "Simulação desconhecida: '$Conexao'." }
+    [string](Get-EstadoOnboarding $simulador)
+}
+
+# Encerra a simulação identificada pela conexão e libera a thread dela.
+function Stop-FonteDemo {
+    param([string]$Conexao)
+
+    $simulador = $script:Simuladores[$Conexao]
+    if (-not $simulador) { return }
+    $script:Simuladores.Remove($Conexao)
+    Stop-Simulador $simulador
+}
+
+# ----- Fonte de produção (Producao): o onboarding real, por enquanto com mock -----
+#
+# Mesmo formato da fonte de demonstração (ver a configuração no início do
+# script): todas as funções recebem e devolvem só texto. O estado vem de
+# Get-NewStatus365-Adaptado, por enquanto um mock.
+
+$SERVERAZURESERVICES = 'http://url.net'
+
+# Lê o atributo flags da conta de computador no Active Directory. Devolve um
+# inteiro, ou $null se o atributo não estiver preenchido. Zero é um valor
+# preenchido: para saber se há valor, compare com $null.
+# Gera uma exceção se a conta não existir ou se o domínio não responder.
+# Não requer o módulo ActiveDirectory: pesquisa o domínio do computador em que
+# o script roda, com o usuário atual.
+function Get-FlagsAD {
+    param([Parameter(Mandatory)][string]$Computer)
+
+    # Caracteres especiais em um filtro LDAP; a barra invertida vem primeiro
+    $conta = $Computer.Trim().Replace('\', '\5c').Replace('*', '\2a').Replace('(', '\28').Replace(')', '\29')
+
+    $pesquisa = [DirectoryServices.DirectorySearcher]::new("(&(objectCategory=computer)(sAMAccountName=$conta`$))")
+    try {
+        $pesquisa.ClientTimeout = [timespan]::FromSeconds(5)
+        [void]$pesquisa.PropertiesToLoad.Add('flags')
+        $resultado = $pesquisa.FindOne()
+    }
+    catch { throw "Não foi possível consultar $Computer no Active Directory: $($_.Exception.GetBaseException().Message)" }
+    finally { $pesquisa.Dispose() }
+
+    if ($null -eq $resultado) { throw "$Computer não foi encontrado no Active Directory." }
+
+    $valores = $resultado.Properties['flags']
+    if ($valores.Count -eq 0) { return $null }
+    return [int]$valores[0]
+}
+
+# MOCK: devolve um dos estados possíveis conforme a hora atual, o mesmo para
+# todas as máquinas. Não consulta $Computer nem $SERVERAZURESERVICES.
+# Ao mudar os estados, mude também Get-EstadosFonteProducao.
+function Get-NewStatus365-Adaptado {
+    param([Parameter(Mandatory)][string]$Computer)
+    $statusPossiveis = @(
+        'Indisponível'
+        'Falha no PósBaixa: Falta flag'
+        'Aguardando ir para Entra'
+        'Entra ID OK'
+        'ATRIBUA ao usuario p/ ENTREGA'
+        'Equipamento OK'
+    )
+    $hora = (Get-Date).Hour
+    $indice = $hora % $statusPossiveis.Count
+    return $statusPossiveis[$indice]
+}
+
+# Devolve, em ordem, os estados que Get-NewStatus365-Adaptado pode informar,
+# com a mesma grafia. A ordem define a cor, do vermelho ao verde. No último,
+# a máquina é concluída e deixa de ser consultada.
+function Get-EstadosFonteProducao {
+    'Indisponível'
+    'Falha no PósBaixa: Falta flag'
+    'Aguardando ir para Entra'
+    'Entra ID OK'
+    'ATRIBUA ao usuario p/ ENTREGA'
+    'Equipamento OK'
+}
+
+# Começa a acompanhar o onboarding de uma máquina e devolve o texto da
+# "conexão".
 function Start-FonteProducao {
     param([string]$Nome)
 
     # A implementar: preparar o que a consulta precisa para a máquina $Nome e
-    # devolver isso como "conexão" (por exemplo, uma tabela com o hostname e
-    # uma sessão aberta). Ideias:
-    #   - a própria máquina (o agente): nada a abrir; a conexão pode ser só o
-    #     hostname.
+    # devolver um texto que identifique esse acompanhamento; o mais simples é
+    # o próprio hostname. Se for preciso guardar objetos entre as consultas
+    # (uma sessão remota, um resultado em cache), guarde-os numa tabela do
+    # script indexada por esse texto, como a fonte de demonstração faz com
+    # os simuladores ($script:Simuladores). Ideias:
+    #   - a própria máquina (o agente): nada a abrir; devolver o hostname.
     #   - outra máquina (o monitor): abrir uma sessão remota, como
     #     New-CimSession ou New-PSSession, ou preparar consultas ao AD, ao
     #     Entra ID ou ao Intune (Microsoft Graph).
     # Não deve demorar: roda na thread da janela. Uma falha deve gerar uma
     # exceção; a máquina fica marcada com falha.
-    # Sem retorno, a conexão é $null e Stop-FonteProducao não é chamada.
+    # Sem retorno, a conexão fica vazia e Stop-FonteProducao não é chamada.
+
+    return $Nome
 }
 
-# Devolve o nome do estado atual do onboarding.
+# Devolve o nome do estado atual do onboarding, um dos de
+# Get-EstadosFonteProducao. A conexão é o próprio hostname (Start-FonteProducao).
 function Get-EstadoFonteProducao {
-    param($Conexao)
+    param([string]$Conexao)
 
-    # A implementar: verificar, do último estado para o primeiro, qual já foi
-    # alcançado e devolver o nome dele, um dos de Get-EstadosFonteProducao.
-    # Verificações possíveis, na própria máquina:
-    #   - Active Directory: (Get-CimInstance Win32_ComputerSystem).PartOfDomain
-    #   - Entra ID: "AzureAdJoined : YES" na saída de dsregcmd /status
-    #   - Intune: uma inscrição MDM em HKLM:\SOFTWARE\Microsoft\Enrollments
-    #   - Defender for Endpoint: OnboardingState = 1 em
-    #     HKLM:\SOFTWARE\Microsoft\Windows Advanced Threat Protection\Status
-    # Deve ser rápida: roda na thread da janela, a cada consulta. Verificações
-    # lentas, como o dsregcmd, devem ser espaçadas ou feitas em segundo plano.
-    # Uma falha deve gerar uma exceção.
-
-    # Provisório, até a implementação: sempre o primeiro estado
-    'Não implementado'
+    # Ao trocar o mock pela consulta real: ela roda na thread da janela, para
+    # cada máquina, a cada $IntervaloConsultaSegundos. Deve ser rápida, ou ser
+    # feita em segundo plano. Uma exceção marca a máquina com falha e encerra o
+    # acompanhamento dela.
+    Get-NewStatus365-Adaptado -Computer $Conexao
 }
 
 # Libera os recursos da conexão.
 function Stop-FonteProducao {
-    param($Conexao)
+    param([string]$Conexao)
 
-    # A implementar: liberar o que Start-FonteProducao abriu (sessões remotas,
-    # threads, arquivos temporários). Chamada quando a máquina chega ao último
-    # estado da fonte, é removida ou falha, e ao fechar o programa. Não é
-    # chamada se a conexão for $null.
+    # A implementar: liberar o que Start-FonteProducao guardou para esta
+    # conexão (sessões remotas, threads, arquivos temporários) e retirá-lo da
+    # tabela do script. Chamada quando a máquina chega ao último estado da
+    # fonte, é removida ou falha, e ao fechar o programa. Não é chamada se a
+    # conexão for vazia.
+
+    return $Conexao
 }
 
 # ----- Escolha da fonte -----
@@ -405,7 +536,7 @@ function Get-FonteOnboarding {
     $configuracao = $FontesOnboarding[$Nome]
     if (-not $configuracao) { throw "Fonte de informações do onboarding desconhecida: '$Nome'." }
 
-    $estados = @(& $configuracao.Estados)
+    $estados = [string[]]@(& $configuracao.Estados)
     if ($estados.Count -eq 0) { throw "A fonte '$Nome' não informou nenhum estado." }
 
     @{
@@ -425,9 +556,10 @@ function Get-FonteOnboarding {
 function Stop-Monitoramento {
     param($Maquina)
 
-    if ($null -eq $Maquina.Conexao) { return }
+    if (-not $Maquina.Conexao) { return }
 
-    try { & $script:Fonte.Encerrar $Maquina.Conexao }
+    # Descarta o retorno: ele se misturaria ao código de saída de Invoke-Agente
+    try { [void](& $script:Fonte.Encerrar ([string]$Maquina.Conexao)) }
     catch { Write-Mensagem "$($Maquina.Nome): falha ao encerrar: $($_.Exception.Message)" }
     $Maquina.Conexao = $null
 }
@@ -447,242 +579,12 @@ function Set-Falha {
     Stop-Monitoramento $Maquina
 }
 
-# ----- Ações do agente: disparadas pela interface (Update-Acoes) -----
-
-# Espera o tempo dado. Com a janela aberta, ela continua respondendo.
-function Wait-Intervalo {
-    param([int]$Milissegundos)
-
-    $relogio = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        if ($script:AoAguardar) { & $script:AoAguardar }
-        Start-Sleep -Milliseconds 50
-    } while ($relogio.ElapsedMilliseconds -lt $Milissegundos)
-}
-
-# Executa o gpupdate /force e só retorna quando ele termina. A saída dele vai
-# para o console. Devolve $true se ele terminou sem erro.
-function Invoke-Gpupdate {
-    param($Maquina)
-
-    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:windir 'System32\gpupdate.exe'), '/force')
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.RedirectStandardInput = $true
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    # O gpupdate escreve na página de código do console (OEM), não em UTF-8
-    $oem = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
-    $info.StandardOutputEncoding = $oem
-    $info.StandardErrorEncoding = $oem
-
-    try {
-        $processo = [Diagnostics.Process]::Start($info)
-        # Se alguma política exigir logoff ou reinicialização, o gpupdate
-        # pergunta se pode fazê-lo; a resposta é não, para não travar à espera
-        $processo.StandardInput.WriteLine('N')
-        $processo.StandardInput.WriteLine('N')
-        $processo.StandardInput.Close()
-        $saida = $processo.StandardOutput.ReadToEndAsync()
-        $erros = $processo.StandardError.ReadToEndAsync()
-        while (-not $processo.HasExited) { Wait-Intervalo 200 }
-        $processo.WaitForExit()
-
-        foreach ($linha in ($saida.Result + "`n" + $erros.Result) -split '\r?\n') {
-            if ($linha.Trim()) { Write-Evento $Maquina "gpupdate: $($linha.Trim())" }
-        }
-        if ($processo.ExitCode -ne 0) { Write-Evento $Maquina "O gpupdate terminou com o código $($processo.ExitCode)." }
-        return $processo.ExitCode -eq 0
-    }
-    catch {
-        Write-Evento $Maquina "Falha ao executar o gpupdate: $($_.Exception.Message)"
-        return $false
-    }
-}
-
-# Chamada pela interface (Update-Acoes), ao perceber o estado
-# $EstadoAcaoEntraID: reaplica as políticas de grupo e, quando termina, tenta
-# a sincronização com Trabalho ou Escola. É síncrona: só retorna no fim das
-# duas ações, e até lá o estado não é consultado e continua o mesmo. A janela
-# continua respondendo. O andamento vai só para o console.
-function Invoke-AcaoEntraID {
-    param($Maquina)
-
-    $script:EmAcao = $true
-    try {
-        Write-Evento $Maquina 'Aplicando as políticas de grupo (gpupdate /force)...'
-        [void](Invoke-Gpupdate $Maquina)
-
-        Write-Evento $Maquina 'Tentando sincronizar com Trabalho ou Escola...'
-        $script:UltimaMensagem = ''
-        if ((Invoke-Sincronizacao) -eq 0) {
-            Write-Evento $Maquina 'Sincronização bem-sucedida. Revise as configurações em Configurações > Contas > Acessar trabalho ou escola.'
-        }
-        else {
-            Write-Evento $Maquina "Tentativa de sincronização sem sucesso. $script:UltimaMensagem"
-        }
-    }
-    finally { $script:EmAcao = $false }
-}
-
-# ----- Estados por tempo: depois do último estado da fonte -----
-#
-# Quando a máquina chega ao último estado da fonte, os horários das transições
-# de $EstadosPorTempo são calculados e salvos, e a fonte deixa de ser
-# consultada. Daí em diante, o estado depende só do relógio: depois de um
-# reboot, de uma hibernação ou de o programa ficar fechado, a máquina retoma
-# direto no estado correspondente à hora atual.
-#
-# Arquivo de horários: uma linha por máquina, no formato
-#   HOSTNAME|horário do 1º estado por tempo|horário do 2º|...
-# com os horários em UTC, no formato ISO 8601, imune a mudanças de fuso e de
-# horário de verão.
-
-# Hora atual em UTC. Isolada em uma função para os testes poderem simulá-la.
-function Get-Agora {
-    [DateTime]::UtcNow
-}
-
-# Horários em que cada estado por tempo começa, a partir do início dado.
-function New-HorariosPorTempo {
-    param([DateTime]$Inicio)
-
-    $horario = $Inicio
-    foreach ($etapa in $EstadosPorTempo) {
-        $horario = $horario.AddSeconds($etapa.Segundos)
-        $horario
-    }
-}
-
-# Carrega os horários salvos, uma vez por execução. Linhas inválidas, ou de
-# uma versão com outra quantidade de estados por tempo, são ignoradas.
-function Initialize-Horarios {
-    if ($null -ne $script:HorariosSalvos) { return }
-    $script:HorariosSalvos = @{}    # chave sem diferença entre maiúsculas e minúsculas
-    if (-not $ArquivoHorarios -or -not (Test-Path -LiteralPath $ArquivoHorarios -PathType Leaf)) { return }
-
-    try { $linhas = [IO.File]::ReadAllLines($ArquivoHorarios) }
-    catch {
-        # Não grava nada nesta execução, para não apagar o que não pôde ser lido
-        $script:SalvarHorarios = $false
-        Write-Mensagem "Não foi possível ler os horários salvos em $ArquivoHorarios`: $($_.Exception.Message)"
-        Write-Mensagem 'As alterações desta execução não serão salvas.'
-        return
-    }
-
-    foreach ($linha in $linhas) {
-        $partes = $linha.Trim() -split '\|'
-        if ($partes.Count -ne @($EstadosPorTempo).Count + 1 -or -not $partes[0]) { continue }
-        try {
-            $horarios = foreach ($texto in $partes[1..($partes.Count - 1)]) {
-                [DateTime]::Parse($texto, [Globalization.CultureInfo]::InvariantCulture,
-                    [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-            }
-            $script:HorariosSalvos[$partes[0]] = @($horarios)
-        }
-        catch { }
-    }
-}
-
-# Grava todos os horários conhecidos. Uma falha só é avisada.
-function Save-ArquivoHorarios {
-    if (-not $script:SalvarHorarios) { return }
-
-    try {
-        [void][IO.Directory]::CreateDirectory((Split-Path $ArquivoHorarios))
-        $linhas = foreach ($nome in $script:HorariosSalvos.Keys) {
-            (@($nome) + @($script:HorariosSalvos[$nome] | ForEach-Object { $_.ToString('o') })) -join '|'
-        }
-        # Grava em um arquivo temporário e troca: uma falha no meio não corrompe o arquivo.
-        # [NullString]::Value, e não $null, que o PowerShell passaria como texto vazio.
-        $temporario = "$ArquivoHorarios.tmp"
-        [IO.File]::WriteAllLines($temporario, [string[]]@($linhas))
-        if (Test-Path -LiteralPath $ArquivoHorarios) { [IO.File]::Replace($temporario, $ArquivoHorarios, [NullString]::Value) }
-        else { [IO.File]::Move($temporario, $ArquivoHorarios) }
-    }
-    catch {
-        Write-Mensagem "Não foi possível salvar os horários em $ArquivoHorarios`: $($_.Exception.Message)"
-    }
-}
-
-# Horários salvos de uma máquina, ou nada.
-function Get-HorariosSalvos {
-    param([string]$Nome)
-
-    Initialize-Horarios
-    $script:HorariosSalvos[$Nome]
-}
-
-# Salva os horários de uma máquina; sem horários, apaga o registro dela.
-function Set-HorariosSalvos {
-    param([string]$Nome, $Horarios)
-
-    Initialize-Horarios
-    if ($Horarios) { $script:HorariosSalvos[$Nome] = @($Horarios) }
-    elseif ($script:HorariosSalvos.ContainsKey($Nome)) { $script:HorariosSalvos.Remove($Nome) }
-    else { return }
-    Save-ArquivoHorarios
-}
-
-# Atualiza o estado de uma máquina na fase por tempo, pela hora atual.
-function Update-EstadoPorTempo {
-    param($Maquina)
-
-    $agora = Get-Agora
-    $estado = $script:Fonte.Estados[-1]
-    for ($i = 0; $i -lt @($EstadosPorTempo).Count; $i++) {
-        if ($agora -ge $Maquina.Horarios[$i]) { $estado = $EstadosPorTempo[$i].Nome }
-    }
-
-    if ($estado -ne $Maquina.Estado) {
-        $Maquina.Estado = $estado
-        $Maquina.Posicao = [array]::IndexOf(@(Get-EstadosPossiveis), $estado)
-        Write-Evento $Maquina $estado
-    }
-
-    if ($Maquina.Posicao -eq $Maquina.Total - 1) {
-        $Maquina.Situacao = 'Concluida'
-    }
-}
-
-# Começa a fase por tempo: salva os horários e libera a fonte (no -Demo, a thread).
-function Start-FasePorTempo {
-    param($Maquina)
-
-    $Maquina.Horarios = @(New-HorariosPorTempo (Get-Agora))
-    Set-HorariosSalvos $Maquina.Nome $Maquina.Horarios
-    Stop-Monitoramento $Maquina
-    $Maquina.Fase = 'Tempo'
-    Update-EstadoPorTempo $Maquina
-}
-
-# Retoma a fase por tempo de uma máquina com horários salvos, sem consultar a
-# fonte. Devolve $true se retomou.
-function Resume-FasePorTempo {
-    param($Maquina)
-
-    $horarios = Get-HorariosSalvos $Maquina.Nome
-    if (-not $horarios) { return $false }
-
-    $Maquina.Horarios = @($horarios)
-    $Maquina.Fase = 'Tempo'
-    Write-Evento $Maquina 'Retomando pelos horários salvos'
-    Update-EstadoPorTempo $Maquina
-    return $true
-}
-
-# Consulta a máquina. No último estado da fonte, passa aos estados por tempo;
-# em falha, interrompe o acompanhamento.
+# Consulta a máquina. No último estado da fonte, ela é concluída; nesse
+# caso e em falha, o acompanhamento é encerrado.
 function Update-Maquina {
     param($Maquina)
 
-    # Na fase por tempo, a fonte já não é consultada
-    if ($Maquina.Fase -eq 'Tempo') {
-        Update-EstadoPorTempo $Maquina
-        return
-    }
-
-    try { $estado = & $script:Fonte.Consultar $Maquina.Conexao }
+    try { $estado = [string](& $script:Fonte.Consultar ([string]$Maquina.Conexao)) }
     catch {
         Set-Falha $Maquina $_.Exception.Message
         return
@@ -694,9 +596,9 @@ function Update-Maquina {
         Write-Evento $Maquina $estado
     }
 
-    # No último estado da fonte, começam os estados por tempo
     if ($estado -eq $script:Fonte.Estados[-1]) {
-        Start-FasePorTempo $Maquina
+        $Maquina.Situacao = 'Concluida'
+        Stop-Monitoramento $Maquina
     }
 }
 
@@ -708,14 +610,10 @@ function Start-Acompanhamento {
         Posicao  = -1         # posição do estado na lista da fonte; -1 = desconhecido
         Total    = @(Get-EstadosPossiveis).Count
         Situacao = 'Ativa'    # Ativa, Concluida ou Falha
-        Conexao  = $null
-        Fase     = 'Fonte'    # Fonte ou Tempo (ver Estados por tempo)
-        Horarios = $null
+        Conexao  = $null      # texto devolvido por Iniciar; vazio = sem conexão
     }
 
-    if (Resume-FasePorTempo $script:Maquina) { return }
-
-    try { $script:Maquina.Conexao = & $script:Fonte.Iniciar $script:Maquina.Nome }
+    try { $script:Maquina.Conexao = [string](& $script:Fonte.Iniciar $script:Maquina.Nome) }
     catch {
         Set-Falha $script:Maquina $_.Exception.Message
         return
@@ -729,7 +627,123 @@ function Update-Monitoramento {
 
 # Textos de todos os estados possíveis, em ordem.
 function Get-EstadosPossiveis {
-    @($script:Fonte.Estados) + @($EstadosPorTempo | ForEach-Object { $_.Nome })
+    $script:Fonte.Estados
+}
+
+# ----- Ações de apoio à sincronização (-TomeAcao) -----
+#
+# Iguais às do monitor, mais as notificações do Windows. Cada ação roda na
+# própria thread, sem travar a janela nem a consulta dos estados, e é disparada
+# uma vez por execução do programa.
+
+# Mostra uma notificação do Windows em nome do agente. Uma falha é avisada uma
+# vez no console e desliga as notificações; a ação continua.
+function Show-Notificacao {
+    param([string]$Titulo, [string]$Texto)
+
+    if (-not $script:Notificar) { return }
+    try {
+        # O Windows só mostra notificações de um programa registrado. O registro
+        # é do usuário atual e não exige administrador.
+        $chave = "HKCU:\Software\Classes\AppUserModelId\$IdNotificacao"
+        if (-not (Test-Path $chave)) { [void](New-Item $chave -Force -ErrorAction Stop) }
+        Set-ItemProperty -Path $chave -Name DisplayName -Value $NomeNotificacao -ErrorAction Stop
+
+        [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+        $xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
+        $xml.LoadXml(('<toast><visual><binding template="ToastGeneric"><text>{0}</text><text>{1}</text></binding></visual></toast>' -f
+            [Security.SecurityElement]::Escape($Titulo), [Security.SecurityElement]::Escape($Texto)))
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($IdNotificacao).Show(
+            [Windows.UI.Notifications.ToastNotification]::new($xml))
+    }
+    catch {
+        $script:Notificar = $false
+        Write-Mensagem "As notificações do Windows não serão mostradas: $($_.Exception.Message)"
+    }
+}
+
+# Começa uma ação em segundo plano. $Funcao é o nome de uma função deste
+# script, sem parâmetros, que use dele só Write-Mensagem e
+# $TempoLimiteSyncSegundos. As mensagens dela são escritas por Write-MensagensAcoes.
+function Start-Acao {
+    param([string]$Funcao)
+
+    $mensagens = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $runspace = [runspacefactory]::CreateRunspace()
+    $runspace.Open()
+    $runspace.SessionStateProxy.SetVariable('mensagens', $mensagens)
+    $runspace.SessionStateProxy.SetVariable('TempoLimiteSyncSegundos', $TempoLimiteSyncSegundos)
+
+    $ps = [powershell]::Create()
+    $ps.Runspace = $runspace
+    [void]$ps.AddScript({
+        param($Nome, $Codigo)
+        function Write-Mensagem { param([string]$Texto = '') $mensagens.Enqueue($Texto) }
+        Set-Item "function:$Nome" ([scriptblock]::Create($Codigo))
+        try { [void](& $Nome) } catch { Write-Mensagem "Falha em $Nome`: $($_.Exception.Message)" }
+    }.ToString()).AddArgument($Funcao).AddArgument((Get-Item "function:$Funcao").Definition)
+
+    $script:Acoes[$Funcao] = @{
+        Mensagens  = $mensagens
+        Runspace   = $runspace
+        PowerShell = $ps
+        Execucao   = $ps.BeginInvoke()
+        Avisada    = $false    # se o fim dela já foi notificado
+        Ultima     = ''        # última mensagem, usada na notificação do fim
+    }
+    Show-Notificacao "Início: $($TitulosAcoes[$Funcao])" 'Em andamento, em segundo plano.'
+}
+
+# Escreve no console as mensagens que as ações deixaram desde a última chamada
+# e notifica o fim de cada ação, com a última mensagem dela.
+function Write-MensagensAcoes {
+    param($Maquina)
+
+    foreach ($nome in $script:Acoes.Keys) {
+        $acao = $script:Acoes[$nome]
+        # Lido antes das mensagens: se já terminou, não chegam outras depois
+        $terminou = $acao.Execucao.IsCompleted
+        $texto = ''
+        while ($acao.Mensagens.TryDequeue([ref]$texto)) {
+            Write-Evento $Maquina $texto
+            $acao.Ultima = $texto
+        }
+        if ($terminou -and -not $acao.Avisada) {
+            $acao.Avisada = $true
+            Show-Notificacao "Fim: $($TitulosAcoes[$nome])" $acao.Ultima
+        }
+    }
+}
+
+# Dispara as ações conforme o estado da máquina, percebido a cada
+# consulta: o gpupdate ao chegar a $EstadoGpupdate; a sincronização no primeiro
+# dos dois últimos estados da fonte que aparecer. Uma não espera a outra.
+function Update-Acoes {
+    if (-not $TomeAcao) { return }
+
+    $maquina = $script:Maquina
+    if ($maquina.Estado -eq $EstadoGpupdate -and -not $script:Acoes.ContainsKey('Invoke-Gpupdate')) {
+        Start-Acao 'Invoke-Gpupdate'
+    }
+    if ($maquina.Estado -in $script:Fonte.Estados[-2, -1] -and -not $script:Acoes.ContainsKey('Invoke-Sincronizacao')) {
+        Start-Acao 'Invoke-Sincronizacao'
+    }
+    Write-MensagensAcoes $maquina
+}
+
+# Deixa de acompanhar as ações, ao fechar o programa. O que já foi pedido ao
+# Windows (gpupdate ou sincronização) continua por conta dele.
+function Stop-Acoes {
+    if ($script:Acoes.Count -eq 0) { return }
+
+    Write-MensagensAcoes $script:Maquina
+    foreach ($acao in $script:Acoes.Values) {
+        $acao.PowerShell.Stop()
+        $acao.PowerShell.Dispose()
+        $acao.Runspace.Dispose()
+    }
+    $script:Acoes.Clear()
 }
 
 # ----- Interface: usa só as funções e os dados do monitoramento -----
@@ -782,21 +796,6 @@ function Update-Tela {
     [Windows.Automation.AutomationProperties]::SetName($Tela.Marca, "$($maquina.Nome): $($maquina.Estado)")
 }
 
-# Último estado percebido pela interface (ver Update-Acoes)
-$script:EstadoPercebido = $null
-
-# Controlador das ações do agente. A cada consulta, a interface percebe o
-# estado mostrado e decide: ao perceber a chegada a $EstadoAcaoEntraID,
-# executa a ação no Entra ID, uma vez só. O monitoramento e a fonte só
-# informam o estado; não disparam nada.
-function Update-Acoes {
-    $estado = $script:Maquina.Estado
-    if ($estado -eq $script:EstadoPercebido) { return }
-    $script:EstadoPercebido = $estado
-
-    if ($estado -eq $EstadoAcaoEntraID) { Invoke-AcaoEntraID $script:Maquina }
-}
-
 # Mostra a janela e só retorna quando ela é fechada.
 function Show-Interface {
     $janela = [Windows.Markup.XamlReader]::Parse(@'
@@ -823,9 +822,6 @@ function Show-Interface {
     $relogio = [Windows.Threading.DispatcherTimer]::new()
     $relogio.Interval = [timespan]::FromSeconds($IntervaloConsultaSegundos)
     $relogio.Add_Tick({
-        # Durante a ação no Entra ID, a janela processa eventos e este relógio
-        # dispararia de novo; o estado só volta a ser consultado no fim dela
-        if ($script:EmAcao) { return }
         Update-Monitoramento
         Update-Tela $tela
         Update-Acoes
@@ -835,25 +831,16 @@ function Show-Interface {
     $antiBloqueio.Interval = [timespan]::FromSeconds($IntervaloAntiBloqueioSegundos)
     $antiBloqueio.Add_Tick({ Invoke-MovimentoMouse })
 
-    # Processa os eventos pendentes da janela (desenho, cliques, mouse) durante
-    # a ação. Com um DispatcherFrame, e não Dispatcher.Invoke: dentro do evento
-    # do relógio, o Invoke faria a janela ignorar o pedido de fechamento.
-    $script:AoAguardar = {
-        $quadro = [Windows.Threading.DispatcherFrame]::new()
-        [void]$janela.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background,
-            [Windows.Threading.DispatcherOperationCallback] { param($q) $q.Continue = $false; $null }, $quadro)
-        [Windows.Threading.Dispatcher]::PushFrame($quadro)
-    }
+    # Para o estado já encontrado ao abrir, sem esperar a primeira consulta
+    $janela.Add_ContentRendered({ Update-Acoes })
 
     Update-Tela $tela
-    Update-Acoes
     $relogio.Start()
     if (Initialize-AntiBloqueio) { $antiBloqueio.Start() }
     try { [void]$janela.ShowDialog() }
     finally {
         $relogio.Stop()
         $antiBloqueio.Stop()
-        $script:AoAguardar = $null
     }
 }
 
@@ -873,7 +860,6 @@ function Invoke-Agente {
         # precisa mais voltar no logon. Fechada antes, ele volta.
         if ($script:Maquina.Situacao -eq 'Concluida') {
             Unregister-InicioAutomatico
-            Set-HorariosSalvos $script:Maquina.Nome $null
         }
         return 0
     }
@@ -883,6 +869,7 @@ function Invoke-Agente {
     }
     finally {
         # Executado também em caso de erro ou Ctrl+C
+        Stop-Acoes
         if ($script:Maquina) { Stop-Monitoramento $script:Maquina }
     }
 }
@@ -922,6 +909,12 @@ if ($Ajuda) {
 }
 
 if ($Sync -and -not $Demo) {
+    if ($TomeAcao) {
+        Write-Mensagem 'A opção -TomeAcao não pode ser usada com -Sync.'
+        Write-Mensagem
+        Show-Ajuda
+        exit 2
+    }
     exit (Invoke-Sincronizacao)
 }
 

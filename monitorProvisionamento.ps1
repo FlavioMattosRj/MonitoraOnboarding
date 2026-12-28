@@ -6,6 +6,10 @@
     a fonte de produção, que por enquanto consulta uma função mock; com -Demo,
     com um onboarding simulado.
 
+    Com -TomeAcao, executa também as ações de apoio à sincronização no
+    computador atual: o gpupdate /force, quando ele chega a "Entra ID OK", e o
+    pedido de sincronização, no primeiro dos dois últimos estados que aparecer.
+
     Códigos de saída:
       0  sucesso
       1  falha na sincronização ou ao abrir a janela
@@ -16,8 +20,12 @@
     Pede a sincronização com Empresa/Escola (MDM) e aguarda o término.
 .PARAMETER Demo
     Abre a janela do monitor com um onboarding simulado (fonte de
-    demonstração). Não consulta nem altera a máquina e tem precedência sobre
-    -Sync.
+    demonstração). Não consulta nem altera a máquina, a não ser com -TomeAcao,
+    e tem precedência sobre -Sync.
+.PARAMETER TomeAcao
+    Executa, em segundo plano, o gpupdate e a sincronização do computador atual
+    conforme o estado dele. Sem este parâmetro, o monitor só acompanha. Com
+    -Demo, os estados são simulados, mas as ações são reais.
 .PARAMETER Maquinas
     Outros hostnames a acompanhar, separados por vírgula. O computador atual é
     sempre o primeiro da lista.
@@ -32,6 +40,8 @@
 .EXAMPLE
     .\monitorProvisionamento.ps1 -Maquinas PC-01,PC-02
 .EXAMPLE
+    .\monitorProvisionamento.ps1 -TomeAcao
+.EXAMPLE
     .\monitorProvisionamento.ps1 -Sync
 #>
 
@@ -45,6 +55,7 @@ param(
     [string]$ValorSolto,
     [switch]$Sync,
     [switch]$Demo,
+    [switch]$TomeAcao,
     [string[]]$Maquinas,
     [Alias('Help')]
     [switch]$Ajuda
@@ -100,6 +111,13 @@ $FontesOnboarding = @{
 # Fonte usada sem -Demo: a de produção. -Demo usa a de demonstração.
 $FontePadrao = 'Producao'
 
+# Estado em que -TomeAcao executa o gpupdate (ver Update-Acoes). Deve ser um dos
+# estados de Get-EstadosFonteProducao, com a mesma grafia.
+$EstadoGpupdate = 'Entra ID OK'
+
+# Ações já disparadas nesta execução, pelo nome da função
+$script:Acoes = @{}
+
 # Máquinas acompanhadas e a fonte que informa os estados (ver Monitoramento)
 $script:Monitoradas = @()
 $script:Fonte = $null
@@ -127,10 +145,53 @@ function Show-Ajuda {
     Write-Mensagem '  -Demo    Abre a janela do monitor com um onboarding simulado.'
     Write-Mensagem '  -Maquinas PC-01,PC-02'
     Write-Mensagem '           Já começa também com estas máquinas.'
+    Write-Mensagem '  -TomeAcao'
+    Write-Mensagem '           Executa o gpupdate e a sincronização neste computador,'
+    Write-Mensagem '           conforme o estado dele. Também vale com -Demo.'
     Write-Mensagem '  -Sync    Pede a sincronização com Empresa/Escola (MDM).'
     Write-Mensagem '  -Ajuda   Mostra esta ajuda. Também aceita -Help.'
     Write-Mensagem
     Write-Mensagem 'Sem opções, abre a janela do monitor com o onboarding real.'
+}
+
+# Executa o gpupdate /force neste computador e só retorna quando ele termina.
+# Devolve o código de saída dele, ou 1 se não puder ser executado.
+function Invoke-Gpupdate {
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:windir 'System32\gpupdate.exe'), '/force')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    # O gpupdate escreve na página de código do console (OEM), não em UTF-8
+    $oem = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+    $info.StandardOutputEncoding = $oem
+    $info.StandardErrorEncoding = $oem
+
+    Write-Mensagem 'Executando o gpupdate /force...'
+    try {
+        $processo = [Diagnostics.Process]::Start($info)
+        # Se alguma política exigir logoff ou reinicialização, o gpupdate
+        # pergunta se pode fazê-lo; a resposta é não, para não travar à espera
+        $processo.StandardInput.WriteLine('N')
+        $processo.StandardInput.WriteLine('N')
+        $processo.StandardInput.Close()
+        $saida = $processo.StandardOutput.ReadToEndAsync()
+        $erros = $processo.StandardError.ReadToEndAsync()
+        # Em intervalos, e não direto no WaitForExit, para poder ser interrompida
+        while (-not $processo.HasExited) { Start-Sleep -Milliseconds 200 }
+        $processo.WaitForExit()
+
+        foreach ($linha in ($saida.Result + "`n" + $erros.Result) -split '\r?\n') {
+            if ($linha.Trim()) { Write-Mensagem "gpupdate: $($linha.Trim())" }
+        }
+        Write-Mensagem "O gpupdate terminou com o código $($processo.ExitCode)."
+        return $processo.ExitCode
+    }
+    catch {
+        Write-Mensagem "Falha ao executar o gpupdate: $($_.Exception.Message)"
+        return 1
+    }
 }
 
 # Pede a sincronização MDM e devolve o código de saída do script.
@@ -328,7 +389,6 @@ function Get-NewStatus365-Adaptado {
     param([Parameter(Mandatory)][string]$Computer)
     $statusPossiveis = @(
         'Indisponível'
-        'Fora do Domínio'
         'Falha no PósBaixa: Falta flag'
         'Aguardando ir para Entra'
         'Entra ID OK'
@@ -345,7 +405,6 @@ function Get-NewStatus365-Adaptado {
 # a máquina é concluída e deixa de ser consultada.
 function Get-EstadosFonteProducao {
     'Indisponível'
-    'Fora do Domínio'
     'Falha no PósBaixa: Falta flag'
     'Aguardando ir para Entra'
     'Entra ID OK'
@@ -577,6 +636,81 @@ function Update-Monitoramento {
     foreach ($maquina in @($script:Monitoradas | Where-Object Situacao -eq 'Ativa')) {
         Update-Maquina $maquina
     }
+}
+
+# ----- Ações de apoio à sincronização (-TomeAcao) -----
+#
+# Só valem para o computador atual: o gpupdate e a sincronização agem na
+# máquina em que são executados. Cada ação roda na própria thread, sem travar
+# a janela, e é disparada uma vez por execução do programa.
+
+# Começa uma ação em segundo plano. $Funcao é o nome de uma função deste
+# script, sem parâmetros, que use dele só Write-Mensagem e
+# $TempoLimiteSyncSegundos. As mensagens dela são escritas por Write-MensagensAcoes.
+function Start-Acao {
+    param([string]$Funcao)
+
+    $mensagens = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $runspace = [runspacefactory]::CreateRunspace()
+    $runspace.Open()
+    $runspace.SessionStateProxy.SetVariable('mensagens', $mensagens)
+    $runspace.SessionStateProxy.SetVariable('TempoLimiteSyncSegundos', $TempoLimiteSyncSegundos)
+
+    $ps = [powershell]::Create()
+    $ps.Runspace = $runspace
+    [void]$ps.AddScript({
+        param($Nome, $Codigo)
+        function Write-Mensagem { param([string]$Texto = '') $mensagens.Enqueue($Texto) }
+        Set-Item "function:$Nome" ([scriptblock]::Create($Codigo))
+        try { [void](& $Nome) } catch { Write-Mensagem "Falha em $Nome`: $($_.Exception.Message)" }
+    }.ToString()).AddArgument($Funcao).AddArgument((Get-Item "function:$Funcao").Definition)
+
+    $script:Acoes[$Funcao] = @{
+        Mensagens  = $mensagens
+        Runspace   = $runspace
+        PowerShell = $ps
+        Execucao   = $ps.BeginInvoke()
+    }
+}
+
+# Escreve no console as mensagens que as ações deixaram desde a última chamada.
+function Write-MensagensAcoes {
+    param($Maquina)
+
+    foreach ($acao in $script:Acoes.Values) {
+        $texto = ''
+        while ($acao.Mensagens.TryDequeue([ref]$texto)) { Write-Evento $Maquina $texto }
+    }
+}
+
+# Dispara as ações conforme o estado do computador atual, percebido a cada
+# consulta: o gpupdate ao chegar a $EstadoGpupdate; a sincronização no primeiro
+# dos dois últimos estados da fonte que aparecer. Uma não espera a outra.
+function Update-Acoes {
+    if (-not $TomeAcao) { return }
+
+    $maquina = $script:Monitoradas | Where-Object Atual
+    if ($maquina.Estado -eq $EstadoGpupdate -and -not $script:Acoes.ContainsKey('Invoke-Gpupdate')) {
+        Start-Acao 'Invoke-Gpupdate'
+    }
+    if ($maquina.Estado -in $script:Fonte.Estados[-2, -1] -and -not $script:Acoes.ContainsKey('Invoke-Sincronizacao')) {
+        Start-Acao 'Invoke-Sincronizacao'
+    }
+    Write-MensagensAcoes $maquina
+}
+
+# Deixa de acompanhar as ações, ao fechar o programa. O que já foi pedido ao
+# Windows (gpupdate ou sincronização) continua por conta dele.
+function Stop-Acoes {
+    if ($script:Acoes.Count -eq 0) { return }
+
+    Write-MensagensAcoes ($script:Monitoradas | Where-Object Atual)
+    foreach ($acao in $script:Acoes.Values) {
+        $acao.PowerShell.Stop()
+        $acao.PowerShell.Dispose()
+        $acao.Runspace.Dispose()
+    }
+    $script:Acoes.Clear()
 }
 
 # ----- Interface: usa só as funções e os dados do monitoramento -----
@@ -859,6 +993,7 @@ function Show-Interface {
     $relogio.Add_Tick({
         Update-Monitoramento
         Update-Tela $tela
+        Update-Acoes
     })
 
     Update-Tela $tela
@@ -890,6 +1025,7 @@ function Invoke-Monitor {
     }
     finally {
         # Executado também em caso de erro ou Ctrl+C
+        Stop-Acoes
         foreach ($maquina in $script:Monitoradas) { Stop-Monitoramento $maquina }
     }
 }
@@ -910,8 +1046,8 @@ if ($Ajuda) {
 }
 
 if ($Sync -and -not $Demo) {
-    if ($Maquinas) {
-        Write-Mensagem 'A opção -Maquinas não pode ser usada com -Sync.'
+    if ($Maquinas -or $TomeAcao) {
+        Write-Mensagem 'As opções -Maquinas e -TomeAcao não podem ser usadas com -Sync.'
         Write-Mensagem
         Show-Ajuda
         exit 2
