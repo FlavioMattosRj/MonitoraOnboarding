@@ -70,7 +70,7 @@ param(
 )
 
 $TempoLimiteSyncSegundos = 120
-$IntervaloConsultaSegundos = 2
+$IntervaloConsultaSegundos = 10
 
 # ----- Fonte de informações do onboarding: configuração -----
 #
@@ -98,8 +98,8 @@ $IntervaloConsultaSegundos = 2
 #              ela. Não é chamada se a conexão for vazia.
 $FontesOnboarding = @{
     # Demonstração: o simulador (seção "Fonte de demonstração"). Percorre os
-    # mesmos estados da fonte de produção, em ordem, avançando sozinho, em
-    # tempo aleatório.
+    # mesmos estados da fonte de produção, em ordem, a partir do segundo,
+    # avançando sozinho, em tempo aleatório.
     Demo     = @{
         Estados   = { Get-EstadosFonteProducao }
         Iniciar   = { param($Nome) Start-FonteDemo $Nome }
@@ -294,12 +294,13 @@ function Get-EstadosOnboarding {
 }
 
 # Inicia o simulador em uma thread isolada (runspace). Ela avança um estado a
-# cada 15 a 30 segundos, em tempo aleatório, e para no último.
+# cada 15 a 30 segundos, em tempo aleatório, e para no último. Começa no segundo
+# estado: o primeiro, o erro temporário na API, não faz parte do caminho normal.
 function Start-Simulador {
     $estados = Get-EstadosOnboarding
     $dados = [hashtable]::Synchronized(@{
         Estados = $estados
-        Estado  = $estados[0]
+        Estado  = $estados[1]
     })
 
     # Só os comandos que a thread usa: um runspace completo gasta bem mais memória
@@ -317,7 +318,7 @@ function Start-Simulador {
     $ps = [powershell]::Create()
     $ps.Runspace = $runspace
     [void]$ps.AddScript({
-        for ($i = 1; $i -lt $dados.Estados.Count; $i++) {
+        for ($i = 2; $i -lt $dados.Estados.Count; $i++) {
             Start-Sleep -Milliseconds (Get-Random -Minimum 15000 -Maximum 30001)
             $dados.Estado = $dados.Estados[$i]
         }
@@ -396,13 +397,17 @@ function Stop-FonteDemo {
 
 $SERVERAZURESERVICES = 'http://url.net'
 
-# Lê o atributo flags da conta de computador no Active Directory. Devolve um
-# inteiro, ou $null se o atributo não estiver preenchido. Zero é um valor
-# preenchido: para saber se há valor, compare com $null.
-# Gera uma exceção se a conta não existir ou se o domínio não responder.
+# Consulta a conta do computador no Active Directory da rede local. Devolve um
+# objeto com:
+#   Presente  $true se a conta existe no domínio, mesmo que desabilitada
+#   Flags     valor inteiro do atributo flags; -1 se não estiver preenchido, e
+#             $null se o computador não estiver no AD
+# Gera uma exceção se a consulta falhar, por exemplo se o domínio não responder:
+# isso não significa que o computador está ausente.
 # Não requer o módulo ActiveDirectory: pesquisa o domínio do computador em que
-# o script roda, com o usuário atual.
-function Get-FlagsAD {
+# o script roda, com o usuário atual. Pode demorar alguns segundos. Ainda não é
+# usada: fica pronta para a consulta real da fonte de produção.
+function Get-ComputadorAD {
     param([Parameter(Mandatory)][string]$Computer)
 
     # Caracteres especiais em um filtro LDAP; a barra invertida vem primeiro
@@ -417,11 +422,13 @@ function Get-FlagsAD {
     catch { throw "Não foi possível consultar $Computer no Active Directory: $($_.Exception.GetBaseException().Message)" }
     finally { $pesquisa.Dispose() }
 
-    if ($null -eq $resultado) { throw "$Computer não foi encontrado no Active Directory." }
+    if ($null -eq $resultado) { return [pscustomobject]@{ Presente = $false; Flags = $null } }
 
     $valores = $resultado.Properties['flags']
-    if ($valores.Count -eq 0) { return $null }
-    return [int]$valores[0]
+    [pscustomobject]@{
+        Presente = $true
+        Flags    = if ($valores.Count -gt 0) { [int]$valores[0] } else { -1 }
+    }
 }
 
 # MOCK: devolve um dos estados possíveis conforme a hora atual, o mesmo para
@@ -430,9 +437,10 @@ function Get-FlagsAD {
 function Get-NewStatus365-Adaptado {
     param([Parameter(Mandatory)][string]$Computer)
     $statusPossiveis = @(
-        'Indisponível'
-        'Falha no PósBaixa: Falta flag'
-        'Aguardando ir para Entra'
+        'Erro temporário na API'
+        'Fora do domínio'
+        'Falha no Rundeck Pos-Baixa: Falta flag'
+        'Aguardando registro no Entra'
         'Entra ID OK'
         'ATRIBUA ao usuario p/ ENTREGA'
         'Equipamento OK'
@@ -443,12 +451,14 @@ function Get-NewStatus365-Adaptado {
 }
 
 # Devolve, em ordem, os estados que Get-NewStatus365-Adaptado pode informar,
-# com a mesma grafia. A ordem define a cor, do vermelho ao verde. No último,
+# com a mesma grafia. A ordem define a cor, do vermelho (segundo) ao verde
+# (último); o primeiro, um erro temporário, fica cinza. No último,
 # a máquina é concluída e deixa de ser consultada.
 function Get-EstadosFonteProducao {
-    'Indisponível'
-    'Falha no PósBaixa: Falta flag'
-    'Aguardando ir para Entra'
+    'Erro temporário na API'
+    'Fora do domínio'
+    'Falha no Rundeck Pos-Baixa: Falta flag'
+    'Aguardando registro no Entra'
     'Entra ID OK'
     'ATRIBUA ao usuario p/ ENTREGA'
     'Equipamento OK'
@@ -832,14 +842,15 @@ function Stop-Avisos {
 
 # ----- Interface: usa só as funções e os dados do monitoramento -----
 
-# Cor do vermelho (primeiro estado) ao verde (último), passando pelo amarelo.
-# Posição desconhecida fica cinza.
+# Cor do vermelho (segundo estado) ao verde (último), passando pelo amarelo. O
+# primeiro estado, o erro temporário na API, não faz parte da evolução: fica
+# cinza, como uma posição desconhecida.
 function Get-CorProgresso {
     param([int]$Posicao, [int]$Total)
 
-    if ($Posicao -lt 0 -or $Posicao -ge $Total) { return '#BFBFBF' }
+    if ($Posicao -lt 1 -or $Posicao -ge $Total) { return '#BFBFBF' }
 
-    $fracao = if ($Total -gt 1) { $Posicao / ($Total - 1) } else { 1 }
+    $fracao = if ($Total -gt 2) { ($Posicao - 1) / ($Total - 2) } else { 1 }
     # 1.0, e não 1: com inteiro, [math]::Min arredondaria a fração
     $r = [int][math]::Round(255 * [math]::Min(1.0, 2 * (1 - $fracao)))
     $g = [int][math]::Round(255 * [math]::Min(1.0, 2 * $fracao))

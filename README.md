@@ -29,10 +29,10 @@ Maiúsculas e minúsculas são equivalentes. Se `-Demo` e `-Sync` forem usados j
 
 ### Janela do monitor
 
-Cada linha mostra o hostname e um retângulo com o nome do estado atual. A cor vai do vermelho (primeiro estado) ao verde (último).
+Cada linha mostra o hostname e um retângulo com o nome do estado atual. A cor vai do vermelho (segundo estado) ao verde (último).
 
 - **Negrito:** a máquina chegou ao último estado e deixou de ser monitorada.
-- **Cinza:** falha ou estado desconhecido.
+- **Cinza:** falha, estado desconhecido ou "Erro temporário na API", que não faz parte da evolução de cores.
 - **+**: pede o nome de uma máquina (até 15 caracteres) e a inclui.
 - **− (vermelho):** remove a máquina da linha. O computador atual não pode ser removido.
 - **Limpar concluídos** (à direita): remove todas as máquinas concluídas, exceto o computador atual. Só aparece quando há outras máquinas na lista.
@@ -103,7 +103,7 @@ Aceita as mesmas opções `-Demo`, `-TomeAcao`, `-Silencio`, `-Sync` e `-Ajuda` 
 ### Janela do agente
 
 - **Título:** o hostname da máquina.
-- **Conteúdo:** o nome do estado atual em letras grandes, sobre a cor do estado, ocupando toda a janela. A cor vai do vermelho (primeiro estado) ao verde (último), e o último estado aparece em negrito.
+- **Conteúdo:** o nome do estado atual em letras grandes, sobre a cor do estado, ocupando toda a janela. A cor vai do vermelho (segundo estado) ao verde (último), com "Erro temporário na API" em cinza, e o último estado aparece em negrito.
 
 Se houver console, cada mudança de estado também é escrita nele, com o hostname e a hora.
 
@@ -123,14 +123,15 @@ Nos dois scripts, a demonstração e a produção usam os mesmos estados, os de 
 
 | # | Estado |
 |---|---|
-| 1 | Indisponível |
-| 2 | Falha no PósBaixa: Falta flag |
-| 3 | Aguardando ir para Entra |
-| 4 | Entra ID OK |
-| 5 | ATRIBUA ao usuario p/ ENTREGA |
-| 6 | Equipamento OK |
+| 1 | Erro temporário na API |
+| 2 | Fora do domínio |
+| 3 | Falha no Rundeck Pos-Baixa: Falta flag |
+| 4 | Aguardando registro no Entra |
+| 5 | Entra ID OK |
+| 6 | ATRIBUA ao usuario p/ ENTREGA |
+| 7 | Equipamento OK |
 
-No último, a máquina é concluída e deixa de ser consultada. Na simulação, cada máquina tem uma thread própria, que percorre os estados em ordem, mudando a cada 15 a 30 segundos.
+No último, a máquina é concluída e deixa de ser consultada. Na simulação, cada máquina tem uma thread própria, que percorre os estados em ordem, a partir do segundo, mudando a cada 15 a 30 segundos. O primeiro, "Erro temporário na API", não é simulado.
 
 ## Organização do código
 
@@ -138,12 +139,12 @@ No último, a máquina é concluída e deixa de ser consultada. Na simulação, 
   - **Demo:** o simulador. Só é usado como demonstração.
   - **Producao:** o onboarding real, ainda não implementado. As funções dela são `Get-EstadosFonteProducao`, `Start-FonteProducao`, `Get-EstadoFonteProducao` e `Stop-FonteProducao`.
     - **Estado:** vem de `Get-NewStatus365-Adaptado`, por enquanto um mock, que escolhe o estado pela hora atual. Os estados estão em [Estados do onboarding](#estados-do-onboarding). A lista de `Get-EstadosFonteProducao` deve ser igual à do mock.
-    - **Leitura do AD:** `Get-FlagsAD -Computer PC-01` lê o atributo `flags` da conta do computador no Active Directory e devolve um inteiro, ou `$null` se não estiver preenchido. Gera uma exceção se a conta não existir ou se o domínio não responder. Não requer o módulo ActiveDirectory, só um computador no domínio. Ainda não é usada pelos programas nem foi testada em um AD real.
+    - **Consulta ao AD:** `Get-ComputadorAD -Computer PC-01` procura a conta do computador no Active Directory da rede local e devolve `Presente` (`$true` ou `$false`) e `Flags`, o valor do atributo `flags`: -1 se não estiver preenchido, `$null` se o computador não estiver no AD. Gera uma exceção se a consulta falhar, por exemplo se o domínio não responder. Não requer o módulo ActiveDirectory, só um computador no domínio. Ainda não é usada pelos programas nem foi testada em um AD real.
 
   As seções das fontes são iguais nos dois scripts: ao mudar uma, mude a outra.
 
   `-Demo` força a demonstração. Sem ele, vale a fonte de `$FontePadrao`, `'Producao'` nos dois scripts.
-- **Monitoramento:** mantém a lista de máquinas e consulta a fonte a cada 2 segundos.
+- **Monitoramento:** mantém a lista de máquinas, consulta a fonte e atualiza a janela a cada 10 segundos (`$IntervaloConsultaSegundos`).
 - **Interface:** usa só o monitoramento e não conhece a fonte.
 
 Para o status real, basta trocar o mock pela consulta real. O agente segue a mesma divisão, com o monitoramento limitado à máquina atual.
@@ -151,7 +152,7 @@ Para o status real, basta trocar o mock pela consulta real. O agente segue a mes
 ## Próximas etapas
 
 - **Status real:** trocar o mock pela consulta real nos dois scripts.
-- **Flag do AD:** testar `Get-FlagsAD` em um computador no domínio e usá-la na consulta real.
+- **Flag do AD:** testar `Get-ComputadorAD` em um computador no domínio e usá-la na consulta real.
 
 ## Requisitos
 
