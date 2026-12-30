@@ -178,14 +178,37 @@ $PausaAposLetraMs = 250
 $script:Voz = $null
 $script:Falar = $true
 
-# Única saída de mensagens do script. Sem console, escrever na tela pode gerar
-# exceção; nesse caso a mensagem é descartada e a execução continua.
+<#
+.SYNOPSIS
+    Escreve uma linha de texto no console. É a única saída de mensagens do
+    script.
+.DESCRIPTION
+    Sem console, escrever na tela pode gerar uma exceção; nesse caso, a
+    mensagem é descartada e a execução continua.
+.PARAMETER Texto
+    Texto a escrever. Sem ele, escreve uma linha em branco.
+.NOTES
+    Contexto de uso: chamada em todo o script, diretamente ou por Write-Evento.
+    Dentro das ações em segundo plano, é substituída por outra de mesmo nome,
+    que põe o texto em uma fila (ver Start-Acao).
+#>
 function Write-Mensagem {
     param([string]$Texto = '')
 
     try { Write-Host $Texto -ErrorAction Stop } catch { }
 }
 
+<#
+.SYNOPSIS
+    Escreve no console o modo de uso e as opções do script.
+.NOTES
+    Contexto de uso: chamada pelo programa principal com -Ajuda (ou -Help) e,
+    depois da mensagem de erro, quando há um parâmetro desconhecido ou uma
+    combinação inválida. Ao criar ou mudar um parâmetro do script, atualize
+    também este texto.
+
+    Parâmetros: nenhum.
+#>
 function Show-Ajuda {
     Write-Mensagem 'Agente de Provisionamento'
     Write-Mensagem
@@ -205,8 +228,22 @@ function Show-Ajuda {
     Write-Mensagem 'Sem opções, abre a janela com o onboarding real desta máquina.'
 }
 
-# Executa o gpupdate /force neste computador e só retorna quando ele termina.
-# Devolve o código de saída dele, ou 1 se não puder ser executado.
+<#
+.SYNOPSIS
+    Executa o gpupdate /force neste computador e só retorna quando ele termina.
+.DESCRIPTION
+    Escreve no console a saída do gpupdate. Se alguma política pedir logoff ou
+    reinicialização, a resposta é não. Não há tempo limite.
+.OUTPUTS
+    Código de saída do gpupdate, ou 1 se ele não puder ser executado.
+.NOTES
+    Contexto de uso: disparada por Update-Acoes, com -TomeAcao, quando o
+    computador atual chega a $EstadoGpupdate. Roda em segundo plano, por
+    Start-Acao, que descarta o valor devolvido. Por isso, do script, só pode
+    usar Write-Mensagem.
+
+    Parâmetros: nenhum.
+#>
 function Invoke-Gpupdate {
     $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:windir 'System32\gpupdate.exe'), '/force')
     $info.UseShellExecute = $false
@@ -245,7 +282,26 @@ function Invoke-Gpupdate {
     }
 }
 
-# Pede a sincronização MDM e devolve o código de saída do script.
+<#
+.SYNOPSIS
+    Pede ao Windows a sincronização com Empresa/Escola (MDM) e aguarda o
+    término.
+.DESCRIPTION
+    Requer o Windows PowerShell 5.1 e um computador inscrito em MDM. Espera até
+    $TempoLimiteSyncSegundos; depois disso, desiste de esperar e considera que
+    houve falha.
+.OUTPUTS
+    Código de saída: 0, concluída; 1, falha ou tempo esgotado; 3, nenhuma
+    inscrição em MDM; 4, versão do PowerShell não suportada.
+.NOTES
+    Contexto de uso: usada de dois modos. Com -Sync, o programa principal a
+    chama diretamente e encerra com o código devolvido. Com -TomeAcao,
+    Update-Acoes a dispara em segundo plano, por Start-Acao, que descarta o
+    código. Por isso, do script, só pode usar Write-Mensagem e
+    $TempoLimiteSyncSegundos.
+
+    Parâmetros: nenhum.
+#>
 function Invoke-Sincronizacao {
     # O PowerShell 7 não carrega as APIs do Windows usadas aqui
     if ($PSVersionTable.PSEdition -ne 'Desktop') {
@@ -297,9 +353,20 @@ function Invoke-Sincronizacao {
 
 # ----- Sistema: início automático e bloqueio de tela -----
 
-# Faz o agente abrir sozinho a cada logon do usuário atual, com a mesma fonte
-# e as mesmas ações (-Demo, -TomeAcao e -Silencio, se for o caso). Não exige administrador. Uma falha só é avisada: o
-# acompanhamento continua.
+<#
+.SYNOPSIS
+    Faz o agente abrir sozinho a cada logon do usuário atual.
+.DESCRIPTION
+    Grava em $ChaveInicioAutomatico o comando que reabre este script com as
+    mesmas opções -Demo, -TomeAcao e -Silencio. Não exige administrador. Uma
+    falha só é avisada no console: o acompanhamento continua.
+.NOTES
+    Contexto de uso: chamada por Invoke-Agente, a cada abertura do agente, para
+    que ele volte depois de uma reinicialização. Também atualiza o registro se
+    as opções ou a pasta do script tiverem mudado.
+
+    Parâmetros: nenhum.
+#>
 function Register-InicioAutomatico {
     $powershell = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $comando = '"{0}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}"' -f $powershell, $PSCommandPath
@@ -313,7 +380,17 @@ function Register-InicioAutomatico {
     catch { Write-Mensagem "Não foi possível ativar o início automático: $($_.Exception.Message)" }
 }
 
-# Desfaz Register-InicioAutomatico.
+<#
+.SYNOPSIS
+    Desfaz o registro de Register-InicioAutomatico.
+.DESCRIPTION
+    Não faz nada se o registro não existir. Uma falha só é avisada no console.
+.NOTES
+    Contexto de uso: chamada por Invoke-Agente, quando a janela é fechada com a
+    máquina no último estado.
+
+    Parâmetros: nenhum.
+#>
 function Unregister-InicioAutomatico {
     try {
         if (Get-ItemProperty -Path $ChaveInicioAutomatico -Name $NomeInicioAutomatico -ErrorAction SilentlyContinue) {
@@ -323,7 +400,20 @@ function Unregister-InicioAutomatico {
     catch { Write-Mensagem "Não foi possível desativar o início automático: $($_.Exception.Message)" }
 }
 
-# Prepara o movimento do mouse. Devolve $false se não for possível.
+<#
+.SYNOPSIS
+    Prepara o movimento do mouse que evita o bloqueio de tela.
+.DESCRIPTION
+    Carrega as funções do Windows usadas por Invoke-MovimentoMouse. Uma falha é
+    avisada no console, e o agente continua sem esse recurso.
+.OUTPUTS
+    $true se o movimento puder ser usado; $false se não.
+.NOTES
+    Contexto de uso: chamada por Show-Interface, uma vez, antes de ligar o
+    relógio do movimento.
+
+    Parâmetros: nenhum.
+#>
 function Initialize-AntiBloqueio {
     try {
         if (-not ('AgenteProvisionamento.Mouse' -as [type])) {
@@ -343,10 +433,21 @@ function Initialize-AntiBloqueio {
     }
 }
 
-# Move o mouse 1 pixel para a esquerda e o devolve à posição original. O
-# movimento é uma entrada real, que reinicia a contagem de inatividade do
-# Windows; mudar só a posição (SetCursorPos) não reiniciaria. A volta usa a
-# posição salva, porque a aceleração do mouse pode alterar o movimento relativo.
+<#
+.SYNOPSIS
+    Move o mouse 1 pixel para a esquerda e o devolve à posição original.
+.DESCRIPTION
+    O movimento é uma entrada real, que reinicia a contagem de inatividade do
+    Windows; mudar só a posição (SetCursorPos) não reiniciaria. A volta usa a
+    posição salva, porque a aceleração do mouse pode alterar o movimento
+    relativo.
+.NOTES
+    Contexto de uso: chamada por um relógio de Show-Interface, a cada
+    $IntervaloAntiBloqueioSegundos, enquanto a janela está aberta. Requer
+    Initialize-AntiBloqueio.
+
+    Parâmetros: nenhum.
+#>
 function Invoke-MovimentoMouse {
     $ponto = New-Object AgenteProvisionamento.Mouse+POINT
     if (-not [AgenteProvisionamento.Mouse]::GetCursorPos([ref]$ponto)) { return }
@@ -356,14 +457,41 @@ function Invoke-MovimentoMouse {
 
 # ----- Fonte de demonstração (Demo): o simulador -----
 
-# Devolve, em ordem, os estados da fonte de demonstração, os da configuração.
+<#
+.SYNOPSIS
+    Devolve, em ordem, os estados que o simulador percorre.
+.DESCRIPTION
+    São os da fonte Demo em $FontesOnboarding, hoje os mesmos da fonte de
+    produção.
+.OUTPUTS
+    Os nomes dos estados.
+.NOTES
+    Contexto de uso: chamada por Start-Simulador, ao iniciar cada simulação.
+
+    Parâmetros: nenhum.
+#>
 function Get-EstadosOnboarding {
     @(& $FontesOnboarding.Demo.Estados)
 }
 
-# Inicia o simulador em uma thread isolada (runspace). Ela avança um estado a
-# cada 15 a 30 segundos, em tempo aleatório, e para no último. Começa no segundo
-# estado: o primeiro, o erro temporário na API, não faz parte do caminho normal.
+<#
+.SYNOPSIS
+    Inicia, em uma thread isolada (runspace), a simulação do onboarding de uma
+    máquina.
+.DESCRIPTION
+    A thread avança um estado a cada 15 a 30 segundos, em tempo aleatório, e
+    para no último. Começa no segundo estado: o primeiro, o erro temporário na
+    API, não faz parte do caminho normal.
+.OUTPUTS
+    Objeto que representa o simulador: Dados (tabela compartilhada com a
+    thread, com Estados e Estado), Runspace, PowerShell e Execucao. É passado a
+    Get-EstadoOnboarding e a Stop-Simulador.
+.NOTES
+    Contexto de uso: chamada por Start-FonteDemo, uma vez para cada máquina
+    acompanhada com -Demo.
+
+    Parâmetros: nenhum.
+#>
 function Start-Simulador {
     $estados = Get-EstadosOnboarding
     $dados = [hashtable]::Synchronized(@{
@@ -400,7 +528,20 @@ function Start-Simulador {
     }
 }
 
-# Devolve o texto do estado atual. Consultar não faz o simulador avançar.
+<#
+.SYNOPSIS
+    Lê o estado atual de um simulador.
+.DESCRIPTION
+    Consultar não faz o simulador avançar. Gera uma exceção se a thread tiver
+    parado antes do último estado.
+.PARAMETER Simulador
+    Objeto devolvido por Start-Simulador.
+.OUTPUTS
+    Nome do estado atual.
+.NOTES
+    Contexto de uso: chamada por Get-EstadoFonteDemo, a cada consulta da
+    máquina.
+#>
 function Get-EstadoOnboarding {
     param($Simulador)
 
@@ -414,7 +555,14 @@ function Get-EstadoOnboarding {
     $estado
 }
 
-# Interrompe o simulador, se ainda estiver rodando, e encerra a thread.
+<#
+.SYNOPSIS
+    Interrompe um simulador, se ainda estiver rodando, e libera a thread dele.
+.PARAMETER Simulador
+    Objeto devolvido por Start-Simulador. Não pode ser usado depois.
+.NOTES
+    Contexto de uso: chamada por Stop-FonteDemo.
+#>
 function Stop-Simulador {
     param($Simulador)
 
@@ -428,8 +576,21 @@ function Stop-Simulador {
 # apenas esse texto (ver a configuração no início do script).
 $script:Simuladores = @{}
 
-# Começa a simular o onboarding de uma máquina. Devolve o texto da conexão:
-# o próprio hostname.
+<#
+.SYNOPSIS
+    Começa a simular o onboarding de uma máquina.
+.DESCRIPTION
+    Guarda o simulador em $script:Simuladores. Se já houver uma simulação com o
+    mesmo nome, ela é encerrada antes.
+.PARAMETER Nome
+    Hostname da máquina a simular.
+.OUTPUTS
+    Texto da conexão, que identifica a simulação nas outras funções da fonte: o
+    próprio hostname.
+.NOTES
+    Contexto de uso: é a operação Iniciar da fonte Demo em $FontesOnboarding.
+    Chamada por Start-Acompanhamento, por meio de $script:Fonte.
+#>
 function Start-FonteDemo {
     param([string]$Nome)
 
@@ -438,7 +599,20 @@ function Start-FonteDemo {
     $Nome
 }
 
-# Devolve o nome do estado atual da simulação identificada pela conexão.
+<#
+.SYNOPSIS
+    Informa o estado atual de uma simulação.
+.DESCRIPTION
+    Gera uma exceção se a conexão for desconhecida ou se o simulador tiver
+    parado antes do fim.
+.PARAMETER Conexao
+    Texto devolvido por Start-FonteDemo.
+.OUTPUTS
+    Nome do estado atual, um dos da fonte.
+.NOTES
+    Contexto de uso: é a operação Consultar da fonte Demo em $FontesOnboarding.
+    Chamada por Update-Maquina, por meio de $script:Fonte.
+#>
 function Get-EstadoFonteDemo {
     param([string]$Conexao)
 
@@ -447,7 +621,18 @@ function Get-EstadoFonteDemo {
     [string](Get-EstadoOnboarding $simulador)
 }
 
-# Encerra a simulação identificada pela conexão e libera a thread dela.
+<#
+.SYNOPSIS
+    Encerra uma simulação e libera a thread dela.
+.DESCRIPTION
+    Não faz nada se a conexão for desconhecida.
+.PARAMETER Conexao
+    Texto devolvido por Start-FonteDemo.
+.NOTES
+    Contexto de uso: é a operação Encerrar da fonte Demo em $FontesOnboarding.
+    Chamada por Stop-Monitoramento, por meio de $script:Fonte, e por
+    Start-FonteDemo, ao recomeçar uma simulação.
+#>
 function Stop-FonteDemo {
     param([string]$Conexao)
 
@@ -465,16 +650,27 @@ function Stop-FonteDemo {
 
 $SERVERAZURESERVICES = 'http://url.net'
 
-# Consulta a conta do computador no Active Directory da rede local. Devolve um
-# objeto com:
-#   Presente  $true se a conta existe no domínio, mesmo que desabilitada
-#   Flags     valor inteiro do atributo flags; -1 se não estiver preenchido, e
-#             $null se o computador não estiver no AD
-# Gera uma exceção se a consulta falhar, por exemplo se o domínio não responder:
-# isso não significa que o computador está ausente.
-# Não requer o módulo ActiveDirectory: pesquisa o domínio do computador em que
-# o script roda, com o usuário atual. Pode demorar alguns segundos. Ainda não é
-# usada: fica pronta para a consulta real da fonte de produção.
+<#
+.SYNOPSIS
+    Consulta a conta de um computador no Active Directory da rede local.
+.DESCRIPTION
+    Pesquisa o domínio do computador em que o script roda, com o usuário atual,
+    e não requer o módulo ActiveDirectory. Pode demorar alguns segundos.
+
+    Gera uma exceção se a consulta falhar, por exemplo se o domínio não
+    responder: isso não significa que o computador está ausente.
+.PARAMETER Computer
+    Hostname a procurar, sem o domínio e sem o cifrão final da conta.
+    Obrigatório.
+.OUTPUTS
+    Objeto com Presente ($true se a conta existe, mesmo que desabilitada) e
+    Flags (valor inteiro do atributo flags; -1 se não estiver preenchido, e
+    $null se o computador não estiver no AD).
+.NOTES
+    Contexto de uso: ainda não é chamada: está pronta para a consulta real da
+    fonte de produção. Como pode demorar, não deve ser chamada diretamente na
+    thread da janela.
+#>
 function Get-ComputadorAD {
     param([Parameter(Mandatory)][string]$Computer)
 
@@ -499,9 +695,21 @@ function Get-ComputadorAD {
     }
 }
 
-# MOCK: devolve um dos estados possíveis conforme a hora atual, o mesmo para
-# todas as máquinas. Não consulta $Computer nem $SERVERAZURESERVICES.
-# Ao mudar os estados, mude também Get-EstadosFonteProducao.
+<#
+.SYNOPSIS
+    MOCK da consulta real: devolve um dos estados possíveis conforme a hora
+    atual.
+.DESCRIPTION
+    O estado é o mesmo para todas as máquinas e muda a cada hora. Não consulta
+    $SERVERAZURESERVICES nem usa o hostname recebido.
+.PARAMETER Computer
+    Hostname da máquina a consultar. Obrigatório, mas ignorado pelo mock.
+.OUTPUTS
+    Nome do estado, um dos de Get-EstadosFonteProducao.
+.NOTES
+    Contexto de uso: chamada por Get-EstadoFonteProducao; será trocada pela
+    consulta real. Ao mudar os estados, mude também Get-EstadosFonteProducao.
+#>
 function Get-NewStatus365-Adaptado {
     param([Parameter(Mandatory)][string]$Computer)
     $statusPossiveis = @(
@@ -518,10 +726,24 @@ function Get-NewStatus365-Adaptado {
     return $statusPossiveis[$indice]
 }
 
-# Devolve, em ordem, os estados que Get-NewStatus365-Adaptado pode informar,
-# com a mesma grafia. A ordem define a cor, do vermelho (segundo) ao verde
-# (último); o primeiro, um erro temporário, fica cinza. No último,
-# a máquina é concluída e deixa de ser consultada.
+<#
+.SYNOPSIS
+    Enumera, em ordem, os estados possíveis do onboarding.
+.DESCRIPTION
+    Devem ter a mesma grafia dos informados por Get-NewStatus365-Adaptado. A
+    ordem define a cor, do vermelho (segundo) ao verde (último); o primeiro, um
+    erro temporário, fica cinza. No último, a máquina é concluída e deixa de
+    ser consultada.
+.OUTPUTS
+    Os nomes dos estados.
+.NOTES
+    Contexto de uso: é a operação Estados das duas fontes em $FontesOnboarding:
+    a de produção e a de demonstração. Executada por Get-FonteOnboarding e, no
+    -Demo, também por Get-EstadosOnboarding. $EstadoGpupdate e $AvisosVoz citam
+    estes estados pelo nome: ao mudar a lista, confira-os.
+
+    Parâmetros: nenhum.
+#>
 function Get-EstadosFonteProducao {
     'Erro temporário na API'
     'Fora do domínio'
@@ -532,8 +754,22 @@ function Get-EstadosFonteProducao {
     'Equipamento OK'
 }
 
-# Começa a acompanhar o onboarding de uma máquina e devolve o texto da
-# "conexão".
+<#
+.SYNOPSIS
+    Começa a acompanhar o onboarding real de uma máquina.
+.DESCRIPTION
+    Por enquanto, só devolve o hostname: o mock não precisa de preparação. O
+    que falta implementar está descrito no corpo da função.
+.PARAMETER Nome
+    Hostname da máquina a acompanhar.
+.OUTPUTS
+    Texto da conexão, que identifica o acompanhamento nas outras funções da
+    fonte: o próprio hostname.
+.NOTES
+    Contexto de uso: é a operação Iniciar da fonte Producao em
+    $FontesOnboarding. Chamada por Start-Acompanhamento, por meio de
+    $script:Fonte.
+#>
 function Start-FonteProducao {
     param([string]$Nome)
 
@@ -554,8 +790,19 @@ function Start-FonteProducao {
     return $Nome
 }
 
-# Devolve o nome do estado atual do onboarding, um dos de
-# Get-EstadosFonteProducao. A conexão é o próprio hostname (Start-FonteProducao).
+<#
+.SYNOPSIS
+    Informa o estado atual do onboarding real de uma máquina, por enquanto
+    obtido do mock.
+.PARAMETER Conexao
+    Texto devolvido por Start-FonteProducao: o hostname.
+.OUTPUTS
+    Nome do estado atual, um dos de Get-EstadosFonteProducao.
+.NOTES
+    Contexto de uso: é a operação Consultar da fonte Producao em
+    $FontesOnboarding. Chamada por Update-Maquina, por meio de $script:Fonte,
+    na thread da janela.
+#>
 function Get-EstadoFonteProducao {
     param([string]$Conexao)
 
@@ -566,7 +813,21 @@ function Get-EstadoFonteProducao {
     Get-NewStatus365-Adaptado -Computer $Conexao
 }
 
-# Libera os recursos da conexão.
+<#
+.SYNOPSIS
+    Encerra o acompanhamento real de uma máquina e libera os recursos dele.
+.DESCRIPTION
+    Por enquanto, não há o que liberar. O que falta implementar está descrito
+    no corpo da função.
+.PARAMETER Conexao
+    Texto devolvido por Start-FonteProducao.
+.OUTPUTS
+    A própria conexão, que quem chama descarta.
+.NOTES
+    Contexto de uso: é a operação Encerrar da fonte Producao em
+    $FontesOnboarding. Chamada por Stop-Monitoramento, por meio de
+    $script:Fonte.
+#>
 function Stop-FonteProducao {
     param([string]$Conexao)
 
@@ -581,8 +842,22 @@ function Stop-FonteProducao {
 
 # ----- Escolha da fonte -----
 
-# Monta, a partir da configuração, a fonte com o nome dado ('Demo' ou
-# 'Producao'), no formato que o monitoramento usa: os estados já enumerados.
+<#
+.SYNOPSIS
+    Monta a fonte de informações do onboarding a partir da configuração.
+.DESCRIPTION
+    Enumera os estados uma única vez. Gera uma exceção se a fonte não existir
+    ou não informar nenhum estado.
+.PARAMETER Nome
+    Nome da fonte em $FontesOnboarding: 'Demo' ou 'Producao'.
+.OUTPUTS
+    Tabela com Estados (já enumerados) e as operações Iniciar, Consultar e
+    Encerrar.
+.NOTES
+    Contexto de uso: chamada pelo programa principal, com 'Demo' se -Demo for
+    usado ou com $FontePadrao. O resultado é entregue a Invoke-Agente, que o
+    guarda em $script:Fonte.
+#>
 function Get-FonteOnboarding {
     param([string]$Nome)
 
@@ -605,7 +880,20 @@ function Get-FonteOnboarding {
 # $script:Fonte é a fonte em uso, montada por Get-FonteOnboarding a partir da
 # configuração do início do script ($FontesOnboarding).
 
-# Deixa de acompanhar a máquina e libera os recursos da fonte (no -Demo, a thread).
+<#
+.SYNOPSIS
+    Deixa de acompanhar a máquina e libera os recursos da fonte (no -Demo, a
+    thread).
+.DESCRIPTION
+    Não muda o estado da máquina. Não faz nada se a conexão já tiver sido
+    encerrada. Uma falha só é avisada no console.
+.PARAMETER Maquina
+    Objeto da máquina, criado por Start-Acompanhamento.
+.NOTES
+    Contexto de uso: chamada quando a máquina chega ao último estado
+    (Update-Maquina) ou falha (Set-Falha), e ao fechar o programa
+    (Invoke-Agente).
+#>
 function Stop-Monitoramento {
     param($Maquina)
 
@@ -617,12 +905,38 @@ function Stop-Monitoramento {
     $Maquina.Conexao = $null
 }
 
+<#
+.SYNOPSIS
+    Escreve no console um evento de uma máquina, com o hostname e a hora.
+.PARAMETER Maquina
+    Objeto da máquina a que o evento se refere.
+.PARAMETER Texto
+    Descrição do evento.
+.NOTES
+    Contexto de uso: chamada a cada mudança de estado (Update-Maquina), falha
+    (Set-Falha) e aviso de voz (Update-Avisos), e para as mensagens das ações
+    em segundo plano (Write-MensagensAcoes).
+#>
 function Write-Evento {
     param($Maquina, [string]$Texto)
 
     Write-Mensagem "$($Maquina.Nome.PadRight(15))  $(Get-Date -Format 'HH:mm:ss')  $Texto"
 }
 
+<#
+.SYNOPSIS
+    Marca uma máquina com falha e encerra o acompanhamento dela.
+.DESCRIPTION
+    A máquina passa a mostrar o motivo no lugar do estado, em cinza, e não é
+    mais consultada nesta execução.
+.PARAMETER Maquina
+    Objeto da máquina que falhou.
+.PARAMETER Motivo
+    Descrição da falha, normalmente a mensagem da exceção.
+.NOTES
+    Contexto de uso: chamada quando a fonte gera uma exceção ao iniciar o
+    acompanhamento (Start-Acompanhamento) ou em uma consulta (Update-Maquina).
+#>
 function Set-Falha {
     param($Maquina, [string]$Motivo)
 
@@ -632,8 +946,18 @@ function Set-Falha {
     Stop-Monitoramento $Maquina
 }
 
-# Consulta a máquina. No último estado da fonte, ela é concluída; nesse
-# caso e em falha, o acompanhamento é encerrado.
+<#
+.SYNOPSIS
+    Consulta na fonte o estado de uma máquina e atualiza o objeto dela.
+.DESCRIPTION
+    Escreve no console só quando o estado muda. No último estado da fonte, a
+    máquina é concluída. Nesse caso e em falha, o acompanhamento é encerrado.
+.PARAMETER Maquina
+    Objeto da máquina a consultar, com o acompanhamento em andamento.
+.NOTES
+    Contexto de uso: chamada por Start-Acompanhamento, para a primeira
+    consulta, e por Update-Monitoramento, a cada $IntervaloConsultaSegundos.
+#>
 function Update-Maquina {
     param($Maquina)
 
@@ -655,7 +979,19 @@ function Update-Maquina {
     }
 }
 
-# Começa a acompanhar o computador atual.
+<#
+.SYNOPSIS
+    Começa a acompanhar o computador atual.
+.DESCRIPTION
+    Cria o objeto da máquina em $script:Maquina, inicia o acompanhamento na
+    fonte e faz a primeira consulta. Se a fonte falhar, a máquina fica marcada
+    com falha. Os campos do objeto estão descritos no corpo da função.
+.NOTES
+    Contexto de uso: chamada por Invoke-Agente, uma vez, antes de mostrar a
+    janela. Equivale a Add-Maquina do monitor, com uma única máquina.
+
+    Parâmetros: nenhum.
+#>
 function Start-Acompanhamento {
     $script:Maquina = [pscustomobject]@{
         Nome     = $env:COMPUTERNAME
@@ -675,23 +1011,59 @@ function Start-Acompanhamento {
     Update-Maquina $script:Maquina
 }
 
+<#
+.SYNOPSIS
+    Consulta a máquina, se ela ainda estiver em acompanhamento.
+.DESCRIPTION
+    Não faz nada se ela já tiver concluído ou falhado.
+.NOTES
+    Contexto de uso: chamada pelo relógio da janela (Show-Interface), a cada
+    $IntervaloConsultaSegundos, antes de Update-Tela, Update-Avisos e
+    Update-Acoes.
+
+    Parâmetros: nenhum.
+#>
 function Update-Monitoramento {
     if ($script:Maquina.Situacao -eq 'Ativa') { Update-Maquina $script:Maquina }
 }
 
-# Textos de todos os estados possíveis, em ordem.
+<#
+.SYNOPSIS
+    Devolve, em ordem, todos os estados possíveis da fonte em uso.
+.OUTPUTS
+    Os nomes dos estados, de $script:Fonte.
+.NOTES
+    Contexto de uso: chamada por Start-Acompanhamento, para saber o total de
+    estados, e por Get-LarguraEstado, para caber o maior nome.
+
+    Parâmetros: nenhum.
+#>
 function Get-EstadosPossiveis {
     $script:Fonte.Estados
 }
 
 # ----- Ações de apoio à sincronização (-TomeAcao) -----
 #
-# Iguais às do monitor, mais as notificações do Windows. Cada ação roda na
+# Só existem no agente: o monitor é um observador passivo. Cada ação roda na
 # própria thread, sem travar a janela nem a consulta dos estados, e é disparada
 # uma vez por execução do programa.
 
-# Mostra uma notificação do Windows em nome do agente. Uma falha é avisada uma
-# vez no console e desliga as notificações; a ação continua.
+<#
+.SYNOPSIS
+    Mostra uma notificação do Windows em nome do agente.
+.DESCRIPTION
+    Registra o agente, para o usuário atual, como origem de notificações, o que
+    o Windows exige e não requer administrador. Uma falha é avisada uma vez no
+    console e desliga as notificações nesta execução ($script:Notificar); a
+    ação continua.
+.PARAMETER Titulo
+    Primeira linha da notificação.
+.PARAMETER Texto
+    Segunda linha, com o detalhe.
+.NOTES
+    Contexto de uso: chamada por Start-Acao, no início de cada ação, e por
+    Write-MensagensAcoes, no fim. Só ocorre com -TomeAcao.
+#>
 function Show-Notificacao {
     param([string]$Titulo, [string]$Texto)
 
@@ -717,9 +1089,23 @@ function Show-Notificacao {
     }
 }
 
-# Começa uma ação em segundo plano. $Funcao é o nome de uma função deste
-# script, sem parâmetros, que use dele só Write-Mensagem e
-# $TempoLimiteSyncSegundos. As mensagens dela são escritas por Write-MensagensAcoes.
+<#
+.SYNOPSIS
+    Começa uma ação de apoio em segundo plano, sem travar a janela, e notifica
+    o início.
+.DESCRIPTION
+    Copia a função para uma thread isolada (runspace) e a registra em
+    $script:Acoes, o que impede que seja disparada de novo. Nessa thread,
+    Write-Mensagem põe o texto em uma fila, lida por Write-MensagensAcoes. O
+    valor devolvido pela ação é descartado.
+.PARAMETER Funcao
+    Nome da função a executar, que deve ter um título em $TitulosAcoes. Ela não
+    pode ter parâmetros obrigatórios e, do script, só pode usar Write-Mensagem
+    e $TempoLimiteSyncSegundos.
+.NOTES
+    Contexto de uso: chamada por Update-Acoes, com 'Invoke-Gpupdate' ou
+    'Invoke-Sincronizacao'.
+#>
 function Start-Acao {
     param([string]$Funcao)
 
@@ -749,8 +1135,19 @@ function Start-Acao {
     Show-Notificacao "Início: $($TitulosAcoes[$Funcao])" 'Em andamento, em segundo plano.'
 }
 
-# Escreve no console as mensagens que as ações deixaram desde a última chamada
-# e notifica o fim de cada ação, com a última mensagem dela.
+<#
+.SYNOPSIS
+    Escreve no console as mensagens que as ações deixaram desde a última
+    chamada e notifica o fim de cada ação.
+.DESCRIPTION
+    A notificação do fim aparece uma vez por ação e traz a última mensagem
+    dela.
+.PARAMETER Maquina
+    Objeto da máquina, cujo nome aparece nas mensagens.
+.NOTES
+    Contexto de uso: chamada por Update-Acoes, a cada consulta, e por
+    Stop-Acoes, para as últimas mensagens ao fechar o programa.
+#>
 function Write-MensagensAcoes {
     param($Maquina)
 
@@ -770,9 +1167,21 @@ function Write-MensagensAcoes {
     }
 }
 
-# Dispara as ações conforme o estado da máquina, percebido a cada
-# consulta: o gpupdate ao chegar a $EstadoGpupdate; a sincronização no primeiro
-# dos dois últimos estados da fonte que aparecer. Uma não espera a outra.
+<#
+.SYNOPSIS
+    Dispara as ações de apoio conforme o estado da máquina.
+.DESCRIPTION
+    O gpupdate é disparado em $EstadoGpupdate; a sincronização, no primeiro dos
+    dois últimos estados da fonte que aparecer. Cada uma ocorre uma vez por
+    execução, e uma não espera a outra. Depois, escreve as mensagens pendentes
+    das ações. Sem -TomeAcao, não faz nada.
+.NOTES
+    Contexto de uso: chamada por Show-Interface: assim que a janela aparece,
+    para o estado já encontrado ao abrir, e pelo relógio, a cada
+    $IntervaloConsultaSegundos, depois da consulta.
+
+    Parâmetros: nenhum.
+#>
 function Update-Acoes {
     if (-not $TomeAcao) { return }
 
@@ -786,8 +1195,18 @@ function Update-Acoes {
     Write-MensagensAcoes $maquina
 }
 
-# Deixa de acompanhar as ações, ao fechar o programa. O que já foi pedido ao
-# Windows (gpupdate ou sincronização) continua por conta dele.
+<#
+.SYNOPSIS
+    Deixa de acompanhar as ações e libera as threads delas.
+.DESCRIPTION
+    Antes, escreve as mensagens pendentes. O que já foi pedido ao Windows
+    (gpupdate ou sincronização) continua por conta dele.
+.NOTES
+    Contexto de uso: chamada por Invoke-Agente, ao fechar o programa, mesmo em
+    caso de erro.
+
+    Parâmetros: nenhum.
+#>
 function Stop-Acoes {
     if ($script:Acoes.Count -eq 0) { return }
 
@@ -802,8 +1221,21 @@ function Stop-Acoes {
 
 # ----- Avisos de voz -----
 
-# Descreve os três últimos caracteres do hostname, uma palavra para cada, pelo
-# alfabeto fonético. Hífens e sublinhados não contam: PC-01 vira "Charlie zero uno".
+<#
+.SYNOPSIS
+    Descreve o final de um hostname pelo alfabeto fonético.
+.DESCRIPTION
+    Usa os três últimos caracteres, uma palavra para cada, conforme
+    $AlfabetoFonetico. Hífens e sublinhados não contam: PC-01 vira "Charlie
+    zero uno".
+.PARAMETER Nome
+    Hostname a descrever.
+.OUTPUTS
+    As palavras, separadas por espaço.
+.NOTES
+    Contexto de uso: chamada por Update-Avisos, para completar as mensagens de
+    $AvisosVoz.
+#>
 function Get-DescricaoFinal {
     param([string]$Nome)
 
@@ -811,8 +1243,22 @@ function Get-DescricaoFinal {
     @($caracteres | ForEach-Object { $AlfabetoFonetico["$_"] }) -join ' '
 }
 
-# Monta a fala em SSML, o formato que permite pausas: a mensagem de $AvisosVoz
-# com a descrição no lugar de {0}, mais as pausas configuradas.
+<#
+.SYNOPSIS
+    Monta a fala de um aviso em SSML, o formato que permite pausas.
+.DESCRIPTION
+    Põe a descrição no lugar de {0} na mensagem, com uma pausa de
+    $PausaAposFinalMs antes dela e de $PausaAposLetraMs depois de cada palavra.
+.PARAMETER Mensagem
+    Mensagem de $AvisosVoz, ainda com {0}.
+.PARAMETER Descricao
+    Descrição do final do hostname, devolvida por Get-DescricaoFinal.
+.OUTPUTS
+    Texto em SSML.
+.NOTES
+    Contexto de uso: chamada por Update-Avisos; o resultado é passado a
+    Start-Fala.
+#>
 function Get-SsmlAviso {
     param([string]$Mensagem, [string]$Descricao)
 
@@ -822,8 +1268,19 @@ function Get-SsmlAviso {
         ([Security.SecurityElement]::Escape($Mensagem) -f $trecho) + '</speak>'
 }
 
-# Fala o texto, em SSML, com a primeira voz em português do Brasil, sem esperar o fim.
-# Falas seguidas entram em fila. Uma falha é avisada uma vez e desliga a voz.
+<#
+.SYNOPSIS
+    Fala um texto com a primeira voz em português do Brasil instalada, sem
+    esperar o fim.
+.DESCRIPTION
+    Cria o sintetizador ($script:Voz) na primeira fala. Falas seguidas entram
+    em fila. Uma falha, como a falta de uma voz em português, é avisada uma vez
+    e desliga a voz nesta execução ($script:Falar).
+.PARAMETER Ssml
+    Fala em SSML, devolvida por Get-SsmlAviso.
+.NOTES
+    Contexto de uso: chamada por Update-Avisos.
+#>
 function Start-Fala {
     param([string]$Ssml)
 
@@ -846,9 +1303,19 @@ function Start-Fala {
     }
 }
 
-# Avisa por voz as máquinas que aparecem pela primeira vez em um dos estados de
-# $AvisosVoz. Cada aviso ocorre uma vez por máquina e por execução. Com
-# -Silencio, não faz nada.
+<#
+.SYNOPSIS
+    Avisa por voz quando a máquina aparece pela primeira vez em um dos estados
+    de $AvisosVoz.
+.DESCRIPTION
+    Cada aviso ocorre uma vez por estado e por execução, e também é escrito no
+    console. Com -Silencio, não faz nada.
+.NOTES
+    Contexto de uso: chamada por Show-Interface: assim que a janela aparece e
+    pelo relógio, a cada $IntervaloConsultaSegundos.
+
+    Parâmetros: nenhum.
+#>
 function Update-Avisos {
     if ($Silencio) { return }
 
@@ -862,7 +1329,18 @@ function Update-Avisos {
     }
 }
 
-# Interrompe as falas e libera o sintetizador, ao fechar o programa.
+<#
+.SYNOPSIS
+    Interrompe as falas, inclusive as que estão na fila, e libera o
+    sintetizador de voz.
+.DESCRIPTION
+    Não faz nada se nenhum aviso tiver sido falado.
+.NOTES
+    Contexto de uso: chamada por Invoke-Agente, ao fechar o programa, mesmo em
+    caso de erro.
+
+    Parâmetros: nenhum.
+#>
 function Stop-Avisos {
     if (-not $script:Voz) { return }
 
@@ -876,9 +1354,23 @@ function Stop-Avisos {
 
 # ----- Interface: usa só as funções e os dados do monitoramento -----
 
-# Cor do vermelho (segundo estado) ao verde (último), passando pelo amarelo. O
-# primeiro estado, o erro temporário na API, não faz parte da evolução: fica
-# cinza, como uma posição desconhecida.
+<#
+.SYNOPSIS
+    Calcula a cor de um estado, do vermelho (segundo) ao verde (último),
+    passando pelo amarelo.
+.DESCRIPTION
+    O primeiro estado, o erro temporário na API, não faz parte da evolução:
+    fica cinza, como uma posição desconhecida.
+.PARAMETER Posicao
+    Posição do estado na lista da fonte, a partir de 0; -1 se for desconhecida.
+.PARAMETER Total
+    Quantidade de estados da fonte.
+.OUTPUTS
+    Cor no formato #RRGGBB.
+.NOTES
+    Contexto de uso: chamada por Update-Tela. Uma máquina com falha fica cinza
+    sem passar por esta função.
+#>
 function Get-CorProgresso {
     param([int]$Posicao, [int]$Total)
 
@@ -894,7 +1386,19 @@ function Get-CorProgresso {
 # Tamanho da letra do estado, em pontos de tela
 $TamanhoLetraEstado = 26
 
-# Largura da janela para caber, em negrito, o nome de qualquer estado.
+<#
+.SYNOPSIS
+    Calcula a largura da janela para caber, em negrito, o nome de qualquer
+    estado.
+.DESCRIPTION
+    Considera o tamanho de letra de $TamanhoLetraEstado.
+.OUTPUTS
+    Largura, na unidade de medida da janela; no mínimo 300.
+.NOTES
+    Contexto de uso: chamada por Show-Interface, uma vez, ao montar a janela.
+
+    Parâmetros: nenhum.
+#>
 function Get-LarguraEstado {
     $maior = 0
     foreach ($estado in Get-EstadosPossiveis) {
@@ -910,7 +1414,18 @@ function Get-LarguraEstado {
     [math]::Max(300, [math]::Ceiling($maior) + 52)
 }
 
-# Mostra na janela o estado atual da máquina.
+<#
+.SYNOPSIS
+    Mostra na janela o estado atual da máquina.
+.DESCRIPTION
+    Atualiza a cor, o texto e a dica do retângulo. Não consulta a fonte.
+.PARAMETER Tela
+    Tabela com os elementos da janela, montada por Show-Interface: Cor (o
+    retângulo) e Marca (o texto do estado).
+.NOTES
+    Contexto de uso: chamada por Show-Interface ao abrir e a cada volta do
+    relógio.
+#>
 function Update-Tela {
     param($Tela)
 
@@ -925,7 +1440,19 @@ function Update-Tela {
     [Windows.Automation.AutomationProperties]::SetName($Tela.Marca, "$($maquina.Nome): $($maquina.Estado)")
 }
 
-# Mostra a janela e só retorna quando ela é fechada.
+<#
+.SYNOPSIS
+    Monta e mostra a janela do agente e só retorna quando ela é fechada.
+.DESCRIPTION
+    Liga dois relógios: um que, a cada $IntervaloConsultaSegundos, consulta a
+    máquina, atualiza a janela, fala os avisos e dispara as ações; e outro que,
+    a cada $IntervaloAntiBloqueioSegundos, move o mouse para evitar o bloqueio
+    de tela. O segundo não é ligado se Initialize-AntiBloqueio falhar.
+.NOTES
+    Contexto de uso: chamada por Invoke-Agente, depois de Start-Acompanhamento.
+
+    Parâmetros: nenhum.
+#>
 function Show-Interface {
     $janela = [Windows.Markup.XamlReader]::Parse(@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -974,8 +1501,22 @@ function Show-Interface {
     }
 }
 
-# Acompanha a máquina na janela, até que ela seja fechada, e devolve o código
-# de saída.
+<#
+.SYNOPSIS
+    Executa o agente: acompanha a máquina na janela até que ela seja fechada.
+.DESCRIPTION
+    Registra o início automático e o remove se a janela for fechada no último
+    estado; fechada antes, o agente volta no próximo logon. Ao terminar, mesmo
+    por erro ou Ctrl+C, encerra as ações, a voz e o acompanhamento.
+.PARAMETER Fonte
+    Fonte de informações do onboarding, montada por Get-FonteOnboarding. Fica
+    em $script:Fonte.
+.OUTPUTS
+    Código de saída do script: 0, sucesso; 1, falha na janela.
+.NOTES
+    Contexto de uso: chamada pelo programa principal, na execução normal e com
+    -Demo.
+#>
 function Invoke-Agente {
     param([hashtable]$Fonte)
 

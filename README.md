@@ -7,7 +7,7 @@ Scripts em PowerShell 5 para acompanhar o onboarding de máquinas em Microsoft 3
 | `monitorProvisionamento.ps1` | Acompanhar várias máquinas a partir de um computador da equipe. |
 | `AgenteProvisionamento.ps1` | Rodar na própria máquina sendo provisionada e mostrar só o estado dela. Veja [Agente de provisionamento](#agente-de-provisionamento). |
 
-> **Status:** em desenvolvimento, em pequenos passos. A simulação (`-Demo`) e o pedido de sincronização (`-Sync`) já existem; a consulta do status real ainda não. Uma função mock ocupa o lugar dela nos dois scripts.
+> **Status:** em desenvolvimento, em pequenos passos. A simulação (`-Demo`) e, no agente, as ações de sincronização (`-Sync` e `-TomeAcao`) já existem; a consulta do status real ainda não. Uma função mock ocupa o lugar dela nos dois scripts.
 
 ## Uso do monitor
 
@@ -19,13 +19,13 @@ Scripts em PowerShell 5 para acompanhar o onboarding de máquinas em Microsoft 3
 |---|---|
 | *(nenhuma)* | Abre a janela do monitor com a fonte de produção. Por enquanto, ela usa uma função mock: o estado depende só da hora atual e é o mesmo para todas as máquinas. |
 | `-Ajuda` | Mostra as opções. Também aceita `-Help`. |
-| `-Sync` | Pede a sincronização com Empresa/Escola (MDM) e aguarda o término. |
-| `-Demo` | Abre a janela do monitor com um onboarding simulado do computador atual. Outras máquinas podem ser incluídas pelo botão **+**. Não consulta nem altera a máquina, a não ser com `-TomeAcao`. |
-| `-TomeAcao` | Executa o `gpupdate` e a sincronização no computador atual, conforme o estado dele. Sem esta opção, o monitor só acompanha. Veja [Ações de apoio à sincronização](#ações-de-apoio-à-sincronização). |
+| `-Demo` | Abre a janela do monitor com um onboarding simulado do computador atual. Outras máquinas podem ser incluídas pelo botão **+**. Não consulta nenhuma máquina. |
 | `-Silencio` | Não fala os [avisos de voz](#avisos-de-voz). |
 | `-Maquinas PC-01,PC-02` | Já começa também com estas máquinas. O computador atual é sempre o primeiro. |
 
-Maiúsculas e minúsculas são equivalentes. Se `-Demo` e `-Sync` forem usados juntos, só a simulação é executada. `-Maquinas` e `-TomeAcao` não podem ser usados com `-Sync`.
+Maiúsculas e minúsculas são equivalentes. Qualquer outra opção é recusada com o código de saída 2.
+
+O monitor é um observador passivo: só acompanha os estados e não executa nenhuma ação nas máquinas, nem no computador em que roda. As [ações de apoio à sincronização](#ações-de-apoio-à-sincronização) são do agente.
 
 ### Janela do monitor
 
@@ -43,26 +43,9 @@ A lista de máquinas é salva a cada alteração em `%LOCALAPPDATA%\MonitorProvi
 
 Se houver console, cada mudança de estado também é escrita nele, com o hostname e a hora. Fechar a janela encerra o programa.
 
-O `-Sync` só funciona em máquinas inscritas em um MDM, como o Intune. O caminho de sucesso ainda não foi testado em uma máquina inscrita.
-
-### Ações de apoio à sincronização
-
-Só são executadas com `-TomeAcao`, e só no computador atual: as outras máquinas da lista são apenas acompanhadas.
-
-| Ação | Quando |
-|---|---|
-| `gpupdate /force` | O computador atual chega a "Entra ID OK". Se o `gpupdate` perguntar se pode fazer logoff ou reiniciar, a resposta é não. |
-| Sincronização com o Intune | O computador atual aparece pela primeira vez em um dos dois últimos estados ("ATRIBUA ao usuario p/ ENTREGA" ou "Equipamento OK"), o que ocorrer primeiro. |
-
-- Cada ação roda em segundo plano, no máximo uma vez por execução do programa. A janela continua respondendo e consultando os estados.
-- As ações são independentes: a sincronização não espera o fim do `gpupdate`. Se "Entra ID OK" não for visto, porque o computador já estava adiante, só a sincronização é executada.
-- O andamento aparece só no console, se houver. Fechar a janela encerra o acompanhamento, mas não cancela o que já foi pedido ao Windows.
-
-> **Atenção:** com o mock ou com `-Demo`, só os estados são simulados. As ações de `-TomeAcao` são reais.
-
 ### Avisos de voz
 
-Nos dois scripts, com qualquer fonte e sem depender de `-TomeAcao`, um aviso é falado na primeira vez que cada máquina aparece em um destes estados:
+Nos dois scripts, com qualquer fonte, um aviso é falado na primeira vez que cada máquina aparece em um destes estados:
 
 | Estado | Mensagem |
 |---|---|
@@ -80,6 +63,8 @@ As mensagens e o alfabeto ficam em `$AvisosVoz` e `$AlfabetoFonetico`, no iníci
 
 ### Códigos de saída
 
+O monitor só usa os códigos 0, 1 e 2; os outros são do agente.
+
 | Código | Significado |
 |---|---|
 | 0 | Sucesso |
@@ -96,9 +81,20 @@ Versão simplificada do monitor, para rodar na própria máquina sendo provision
 .\AgenteProvisionamento.ps1 [opções]
 ```
 
-Aceita as mesmas opções `-Demo`, `-TomeAcao`, `-Silencio`, `-Sync` e `-Ajuda` do monitor. Qualquer outra opção é recusada com o código de saída 2. Sem `-Demo`, o agente usa a fonte de produção, por enquanto com a mesma função mock do monitor (ver [Organização do código](#organização-do-código)).
+| Opção | O que faz |
+|---|---|
+| *(nenhuma)* | Abre a janela com o estado desta máquina, pela fonte de produção. |
+| `-Ajuda` | Mostra as opções. Também aceita `-Help`. |
+| `-Demo` | Abre a janela com um onboarding simulado desta máquina. |
+| `-TomeAcao` | Executa o `gpupdate` e a sincronização, conforme o estado da máquina. Veja [Ações de apoio à sincronização](#ações-de-apoio-à-sincronização). |
+| `-Silencio` | Não fala os [avisos de voz](#avisos-de-voz). |
+| `-Sync` | Pede a sincronização com Empresa/Escola (MDM) e aguarda o término, sem abrir a janela. |
 
-> **Atenção:** com o mock ou com `-Demo`, só os estados são simulados. As ações de `-TomeAcao` são reais.
+Qualquer outra opção é recusada com o código de saída 2. Se `-Demo` e `-Sync` forem usados juntos, só a simulação é executada. `-TomeAcao` não pode ser usado com `-Sync`.
+
+O `-Sync` só funciona em máquinas inscritas em um MDM, como o Intune. O caminho de sucesso ainda não foi testado em uma máquina inscrita.
+
+Sem `-Demo`, o agente usa a fonte de produção, por enquanto com a mesma função mock do monitor (ver [Organização do código](#organização-do-código)).
 
 ### Janela do agente
 
@@ -112,10 +108,24 @@ Se houver console, cada mudança de estado também é escrita nele, com o hostna
 - **Volta após reinicializar:** ao abrir, o agente se registra para abrir sozinho no logon do usuário atual (chave `Run` em `HKCU`, sem exigir administrador), com as mesmas opções `-Demo`, `-TomeAcao` e `-Silencio`. Após um reboot, ele consulta a fonte de novo; com `-TomeAcao`, a ação do estado encontrado é executada de novo.
 - **Encerramento:** fechar a janela no último estado remove esse registro. Fechada antes disso, ela volta no próximo logon.
 - **Sem bloqueio de tela:** a cada 60 segundos, enquanto a janela estiver aberta, o agente move o mouse 1 pixel para a esquerda e o devolve à posição original. O movimento conta como atividade para o Windows e adia o bloqueio por inatividade.
-- **Ações de apoio à sincronização:** só com `-TomeAcao`, nas mesmas condições do monitor (ver [Ações de apoio à sincronização](#ações-de-apoio-à-sincronização)). Rodam em segundo plano: "Entra ID OK" não gera nenhuma espera, e os estados continuam sendo consultados. Sem `-TomeAcao`, o agente só acompanha.
-- **Avisos das ações:** o início e o fim de cada ação aparecem no console, se houver, e em notificações do Windows, com o nome "Agente de Onboarding". As notificações são do próprio agente, não do Intune, e podem ser ocultadas pelo modo Não Incomodar ou por política. Para emiti-las, o agente se registra em `HKCU\Software\Classes\AppUserModelId\AgenteProvisionamento`.
 
 O registro de início automático aponta para o local atual do script. Se o arquivo for movido com o registro ativo, abra o agente pelo novo local para atualizar o caminho.
+
+### Ações de apoio à sincronização
+
+Só existem no agente e só são executadas com `-TomeAcao`. Sem essa opção, o agente só acompanha.
+
+| Ação | Quando |
+|---|---|
+| `gpupdate /force` | A máquina chega a "Entra ID OK". Se o `gpupdate` perguntar se pode fazer logoff ou reiniciar, a resposta é não. |
+| Sincronização com o Intune | A máquina aparece pela primeira vez em um dos dois últimos estados ("ATRIBUA ao usuario p/ ENTREGA" ou "Equipamento OK"), o que ocorrer primeiro. |
+
+- Cada ação roda em segundo plano, no máximo uma vez por execução do programa. A janela continua respondendo e consultando os estados.
+- As ações são independentes: a sincronização não espera o fim do `gpupdate`. Se "Entra ID OK" não for visto, porque a máquina já estava adiante, só a sincronização é executada.
+- O início e o fim de cada ação aparecem no console, se houver, e em notificações do Windows, com o nome "Agente de Onboarding". As notificações são do próprio agente, não do Intune, e podem ser ocultadas pelo modo Não Incomodar ou por política. Para emiti-las, o agente se registra em `HKCU\Software\Classes\AppUserModelId\AgenteProvisionamento`.
+- Fechar a janela encerra o acompanhamento, mas não cancela o que já foi pedido ao Windows.
+
+> **Atenção:** com o mock ou com `-Demo`, só os estados são simulados. As ações de `-TomeAcao` são reais.
 
 ## Estados do onboarding
 
@@ -156,4 +166,4 @@ Para o status real, basta trocar o mock pela consulta real. O agente segue a mes
 
 ## Requisitos
 
-- Windows PowerShell 5.1 (`powershell.exe`), presente em todo Windows 10 e 11. O PowerShell 7 (`pwsh`) não é necessário. No monitor, o `-Sync` não funciona no PowerShell 7. O agente funciona com ou sem o 7 instalado: aberto nele, por exemplo pela extensão PowerShell do VS Code, ele se reabre sozinho no Windows PowerShell 5.1, no mesmo console e com as mesmas opções.
+- Windows PowerShell 5.1 (`powershell.exe`), presente em todo Windows 10 e 11. O PowerShell 7 (`pwsh`) não é necessário. O agente funciona com ou sem o 7 instalado: aberto nele, por exemplo pela extensão PowerShell do VS Code, ele se reabre sozinho no Windows PowerShell 5.1, no mesmo console e com as mesmas opções.
