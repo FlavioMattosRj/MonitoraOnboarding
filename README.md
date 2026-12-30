@@ -86,8 +86,8 @@ Versão simplificada do monitor, para rodar na própria máquina sendo provision
 |---|---|
 | *(nenhuma)* | Abre a janela com o estado desta máquina, pela fonte de produção. |
 | `-Ajuda` | Mostra as opções. Também aceita `-Help`. |
-| `-Demo` | Abre a janela com um onboarding simulado desta máquina. |
-| `-TomeAcao` | Executa o `gpupdate` e a sincronização, conforme o estado da máquina. Veja [Ações de apoio à sincronização](#ações-de-apoio-à-sincronização). |
+| `-Demo` | Abre a janela com um onboarding simulado desta máquina, inclusive a [inscrição no MDM](#inscrição-no-mdm). |
+| `-TomeAcao` | Corrige a [inscrição no MDM](#inscrição-no-mdm) e pede a [sincronização](#ações-de-apoio-à-sincronização), se for o caso. |
 | `-Silencio` | Não fala os [avisos de voz](#avisos-de-voz). |
 | `-Sync` | Pede a sincronização com Empresa/Escola (MDM) e aguarda o término, sem abrir a janela. |
 
@@ -101,6 +101,7 @@ Sem `-Demo`, o agente usa a fonte de produção, por enquanto com a mesma funç�
 
 - **Título:** o hostname da máquina.
 - **Conteúdo:** o nome do estado atual em letras grandes, sobre a cor do estado, ocupando toda a janela. A cor vai do vermelho (segundo estado) ao verde (último), com "Erro temporário na API" em cinza, e o último estado aparece em negrito.
+- **Notificações:** um campo com letras pequenas, abaixo do estado, com o andamento da [inscrição no MDM](#inscrição-no-mdm). Só aparece a partir de "Aguardando registro no Entra".
 
 Se houver console, cada mudança de estado também é escrita nele, com o hostname e a hora.
 
@@ -112,21 +113,38 @@ Se houver console, cada mudança de estado também é escrita nele, com o hostna
 
 O registro de início automático aponta para o local atual do script. Se o arquivo for movido com o registro ativo, abra o agente pelo novo local para atualizar o caminho.
 
+### Inscrição no MDM
+
+A partir de "Aguardando registro no Entra", ou de um estado seguinte que não seja o último, o agente consulta a cada 30 segundos a inscrição automática (enrollment) desta máquina no Intune e lista as mudanças no campo de notificações e no console. As consultas rodam em segundo plano. O acompanhamento termina quando a máquina está inscrita ou chega ao último estado.
+
+Sem `-TomeAcao`, o agente só lista. Com ele, tenta também corrigir a inscrição:
+
+| Situação | Correção | Repetição |
+|---|---|---|
+| No domínio, mas ainda fora do Entra ID | Inicia a tarefa `Automatic-Device-Join` do Windows | A cada 15 min, até 6 vezes |
+| A tarefa de inscrição, criada pela GPO, não existe | `gpupdate /force` | A cada 15 min, até 3 vezes |
+| A tarefa não está em execução nem prevista para os próximos 5 minutos | Inicia a tarefa | A cada 5 min, até 3 vezes |
+| A última tentativa foi interrompida, inclusive por desligamento | Inicia a tarefa | A cada 5 min, até 3 vezes |
+| A tarefa está desabilitada | Habilita e inicia a tarefa | A cada 5 min, até 3 vezes |
+| Em erro há 15 minutos ou mais | `gpupdate /force` e reinício da tarefa | A cada 15 min, até 3 vezes |
+
+- **Sem correção automática:** fora do domínio, inscrição em outro MDM e erros que repetir não resolve, como falta de licença ou limite de dispositivos. Nesses casos, o campo orienta o que verificar.
+- **Administrador:** no logon, o agente abre sem esses direitos. Assim, ele acompanha a inscrição e executa o `gpupdate`, mas pode não ver nem iniciar as tarefas do Windows. Para ter todas as correções, abra-o como administrador.
+- **Com `-Demo`:** a inscrição é simulada em cerca de 30 segundos, com duas falhas, uma tentativa interrompida e um erro de rede prolongado, até o sucesso. O campo mostra a correção escolhida em cada caso, com ou sem `-TomeAcao`. As decisões são tomadas pela mesma lógica da inscrição real, mas nada é lido nem executado na máquina.
+- **`gpupdate`:** só é executado como parte dessas correções, e não mais ao chegar a "Entra ID OK". Se ele perguntar se pode fazer logoff ou reiniciar, a resposta é não.
+- **Configuração:** estado inicial, intervalos e limites ficam no início do script, em "Inscrição no MDM: configuração".
+
+> **Atenção:** testado só com cenários simulados. Falta validar em uma máquina real em inscrição.
+
 ### Ações de apoio à sincronização
 
-Só existem no agente e só são executadas com `-TomeAcao`. Sem essa opção, o agente só acompanha.
+Só existem no agente e só são executadas com `-TomeAcao`. A sincronização com o Intune é pedida quando a máquina aparece pela primeira vez em um dos dois últimos estados ("ATRIBUA ao usuario p/ ENTREGA" ou "Equipamento OK"), o que ocorrer primeiro.
 
-| Ação | Quando |
-|---|---|
-| `gpupdate /force` | A máquina chega a "Entra ID OK". Se o `gpupdate` perguntar se pode fazer logoff ou reiniciar, a resposta é não. |
-| Sincronização com o Intune | A máquina aparece pela primeira vez em um dos dois últimos estados ("ATRIBUA ao usuario p/ ENTREGA" ou "Equipamento OK"), o que ocorrer primeiro. |
-
-- Cada ação roda em segundo plano, no máximo uma vez por execução do programa. A janela continua respondendo e consultando os estados.
-- As ações são independentes: a sincronização não espera o fim do `gpupdate`. Se "Entra ID OK" não for visto, porque a máquina já estava adiante, só a sincronização é executada.
-- O início e o fim de cada ação aparecem no console, se houver, e em notificações do Windows, com o nome "Agente de Onboarding". As notificações são do próprio agente, não do Intune, e podem ser ocultadas pelo modo Não Incomodar ou por política. Para emiti-las, o agente se registra em `HKCU\Software\Classes\AppUserModelId\AgenteProvisionamento`.
+- Roda em segundo plano, no máximo uma vez por execução do programa.
+- O início e o fim aparecem no console, se houver, e em notificações do Windows, com o nome "Agente de Onboarding". As notificações são do próprio agente, não do Intune, e podem ser ocultadas pelo modo Não Incomodar ou por política. Para emiti-las, o agente se registra em `HKCU\Software\Classes\AppUserModelId\AgenteProvisionamento`.
 - Fechar a janela encerra o acompanhamento, mas não cancela o que já foi pedido ao Windows.
 
-> **Atenção:** com o mock ou com `-Demo`, só os estados são simulados. As ações de `-TomeAcao` são reais.
+> **Atenção:** com o mock, só os estados são simulados: as ações de `-TomeAcao` são reais, inclusive as de inscrição. Com `-Demo`, a inscrição e as correções também são simuladas, mas o pedido de sincronização de `-TomeAcao` é real.
 
 ## Monitor de inscrição no MDM
 
