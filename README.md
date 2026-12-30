@@ -101,7 +101,7 @@ Sem `-Demo`, o agente usa a fonte de produção, por enquanto com a mesma funç�
 
 - **Título:** o hostname da máquina.
 - **Conteúdo:** o nome do estado atual em letras grandes, sobre a cor do estado, ocupando toda a janela. A cor vai do vermelho (segundo estado) ao verde (último), com "Erro temporário na API" em cinza, e o último estado aparece em negrito.
-- **Notificações:** um campo com letras pequenas, abaixo do estado, com o andamento da [inscrição no MDM](#inscrição-no-mdm). Só aparece a partir de "Aguardando registro no Entra".
+- **Notificações:** um campo com letras pequenas, abaixo do estado, com o andamento da [inscrição no MDM](#inscrição-no-mdm). Aparece em "Entra ID OK" e desaparece em um dos dois últimos estados.
 
 Se houver console, cada mudança de estado também é escrita nele, com o hostname e a hora.
 
@@ -115,23 +115,26 @@ O registro de início automático aponta para o local atual do script. Se o arqu
 
 ### Inscrição no MDM
 
-A partir de "Aguardando registro no Entra", ou de um estado seguinte que não seja o último, o agente consulta a cada 30 segundos a inscrição automática (enrollment) desta máquina no Intune e lista as mudanças no campo de notificações e no console. As consultas rodam em segundo plano. O acompanhamento termina quando a máquina está inscrita ou chega ao último estado.
+Ao chegar a "Entra ID OK", o agente começa a acompanhar a inscrição automática (enrollment) desta máquina no Intune. A cada 30 segundos, em segundo plano, consulta a situação e lista as mudanças no campo de notificações e no console, se houver.
+
+- **Fim:** só "ATRIBUA ao usuario p/ ENTREGA" e "Equipamento OK" encerram o acompanhamento e escondem o campo. Esses estados só ocorrem se a inscrição foi bem sucedida, mesmo que o agente não a tenha detectado.
+- **Outros estados:** não interrompem nada, inclusive "Erro temporário na API". O campo continua visível.
+- **Inscrição detectada antes:** o campo mostra "Máquina inscrita no Intune" e fica visível até um desses dois estados.
 
 Sem `-TomeAcao`, o agente só lista. Com ele, tenta também corrigir a inscrição:
 
 | Situação | Correção | Repetição |
 |---|---|---|
-| No domínio, mas ainda fora do Entra ID | Inicia a tarefa `Automatic-Device-Join` do Windows | A cada 15 min, até 6 vezes |
 | A tarefa de inscrição, criada pela GPO, não existe | `gpupdate /force` | A cada 15 min, até 3 vezes |
 | A tarefa não está em execução nem prevista para os próximos 5 minutos | Inicia a tarefa | A cada 5 min, até 3 vezes |
 | A última tentativa foi interrompida, inclusive por desligamento | Inicia a tarefa | A cada 5 min, até 3 vezes |
 | A tarefa está desabilitada | Habilita e inicia a tarefa | A cada 5 min, até 3 vezes |
 | Em erro há 15 minutos ou mais | `gpupdate /force` e reinício da tarefa | A cada 15 min, até 3 vezes |
 
-- **Sem correção automática:** fora do domínio, inscrição em outro MDM e erros que repetir não resolve, como falta de licença ou limite de dispositivos. Nesses casos, o campo orienta o que verificar.
-- **Administrador:** no logon, o agente abre sem esses direitos. Assim, ele acompanha a inscrição e executa o `gpupdate`, mas pode não ver nem iniciar as tarefas do Windows. Para ter todas as correções, abra-o como administrador.
-- **Com `-Demo`:** a inscrição é simulada em cerca de 30 segundos, com duas falhas, uma tentativa interrompida e um erro de rede prolongado, até o sucesso. O campo mostra a correção escolhida em cada caso, com ou sem `-TomeAcao`. As decisões são tomadas pela mesma lógica da inscrição real, mas nada é lido nem executado na máquina.
-- **`gpupdate`:** só é executado como parte dessas correções, e não mais ao chegar a "Entra ID OK". Se ele perguntar se pode fazer logoff ou reiniciar, a resposta é não.
+- **Sem correção automática:** máquina fora do domínio ou ainda não registrada no Entra ID, inscrição em outro MDM e erros que repetir não resolve, como falta de licença ou limite de dispositivos. Nesses casos, o campo orienta o que verificar.
+- **Administrador:** no logon, o agente abre sem esses direitos. Assim, ele acompanha a inscrição e executa o `gpupdate`, mas pode não ver nem iniciar a tarefa de inscrição. Para ter todas as correções, abra-o como administrador.
+- **Com `-Demo`:** a inscrição é simulada em cerca de 30 segundos, com duas falhas, uma tentativa interrompida e um erro de rede prolongado, até o sucesso. O campo mostra a correção escolhida em cada caso, com ou sem `-TomeAcao`. As decisões são tomadas pela mesma lógica da inscrição real, mas nada é lido nem executado na máquina. O estado permanece em "Entra ID OK" até um minuto depois do fim da simulação (`$EsperaAposInscricaoDemoSegundos`).
+- **`gpupdate`:** só é executado como parte dessas correções, e não sempre que a máquina chega a "Entra ID OK". Se ele perguntar se pode fazer logoff ou reiniciar, a resposta é não.
 - **Configuração:** estado inicial, intervalos e limites ficam no início do script, em "Inscrição no MDM: configuração".
 
 > **Atenção:** testado só com cenários simulados. Falta validar em uma máquina real em inscrição.
@@ -185,7 +188,7 @@ Nos dois scripts, a demonstração e a produção usam os mesmos estados, os de 
 | 6 | ATRIBUA ao usuario p/ ENTREGA |
 | 7 | Equipamento OK |
 
-No último, a máquina é concluída e deixa de ser consultada. Na simulação, cada máquina tem uma thread própria, que percorre os estados em ordem, a partir do segundo, mudando a cada 15 a 30 segundos. O primeiro, "Erro temporário na API", não é simulado.
+No último, a máquina é concluída e deixa de ser consultada. Na simulação, cada máquina tem uma thread própria, que percorre os estados em ordem, a partir do segundo, mudando a cada 15 a 30 segundos. No agente, "Entra ID OK" dura até um minuto depois do fim da simulação da [inscrição no MDM](#inscrição-no-mdm). O primeiro, "Erro temporário na API", não é simulado.
 
 ## Organização do código
 
@@ -195,7 +198,7 @@ No último, a máquina é concluída e deixa de ser consultada. Na simulação, 
     - **Estado:** vem de `Get-NewStatus365-Adaptado`, por enquanto um mock, que escolhe o estado pela hora atual. Os estados estão em [Estados do onboarding](#estados-do-onboarding). A lista de `Get-EstadosFonteProducao` deve ser igual à do mock.
     - **Consulta ao AD:** `Get-ComputadorAD -Computer PC-01` procura a conta do computador no Active Directory da rede local e devolve `Presente` (`$true` ou `$false`) e `Flags`, o valor do atributo `flags`: -1 se não estiver preenchido, `$null` se o computador não estiver no AD. Gera uma exceção se a consulta falhar, por exemplo se o domínio não responder. Não requer o módulo ActiveDirectory, só um computador no domínio. Ainda não é usada pelos programas nem foi testada em um AD real.
 
-  As seções das fontes são iguais nos dois scripts: ao mudar uma, mude a outra.
+  As seções das fontes são iguais nos dois scripts, exceto a espera da inscrição no MDM no simulador do agente: ao mudar uma, mude a outra.
 
   `-Demo` força a demonstração. Sem ele, vale a fonte de `$FontePadrao`, `'Producao'` nos dois scripts.
 - **Monitoramento:** mantém a lista de máquinas, consulta a fonte e atualiza a janela a cada 10 segundos (`$IntervaloConsultaSegundos`).

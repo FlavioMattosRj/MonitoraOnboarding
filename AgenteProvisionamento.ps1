@@ -8,9 +8,12 @@
     Windows PowerShell 5.1. Sem parâmetros, usa a fonte de produção, que por
     enquanto consulta uma função mock; com -Demo, um onboarding simulado.
 
-    A partir de "Aguardando registro no Entra", um campo de notificações aparece
-    na janela e lista o andamento da inscrição (enrollment) no MDM. Com -Demo, a
-    inscrição também é simulada, com duas falhas e as correções delas.
+    Ao chegar a "Entra ID OK", o agente começa a acompanhar a inscrição
+    (enrollment) no MDM, e um campo de notificações na janela lista o andamento.
+    Só os dois últimos estados o encerram: eles indicam que a inscrição foi bem
+    sucedida, mesmo que isso não tenha sido detectado. Com -Demo, a inscrição também é
+    simulada, com duas falhas e as correções delas, e o estado só muda um minuto
+    depois que ela termina.
 
     Com -TomeAcao, e só com ele, executa também, em segundo plano:
       - as correções da inscrição, quando ela não está em execução, foi
@@ -132,9 +135,10 @@ $TitulosAcoes = @{
 
 # ----- Inscrição no MDM: configuração -----
 
-# Estado a partir do qual a inscrição é acompanhada e o campo de notificações
-# aparece. Deve ser um dos estados de Get-EstadosFonteProducao, com a mesma grafia.
-$EstadoInscricao = 'Aguardando registro no Entra'
+# Estado em que começa o acompanhamento da inscrição e aparece o campo de
+# notificações. Os dois só terminam em um dos dois últimos estados. Deve ser um dos
+# estados de Get-EstadosFonteProducao, com a mesma grafia.
+$EstadoInscricao = 'Entra ID OK'
 
 $IntervaloInscricaoSegundos = 30
 $MinutosErroProlongado = 15         # tempo em erro até uma nova correção
@@ -143,10 +147,8 @@ $FalhasSeguidasLimite = 3           # do mesmo erro, dos que exigem correção m
 $TempoLimiteGpupdateSegundos = 300
 
 # Correções executadas com -TomeAcao (ver Get-AcaoInscricao): descrição, minutos
-# entre duas execuções e máximo de execuções. O registro no Entra ID tem mais
-# tentativas, porque depende da sincronização do AD, que pode demorar.
+# entre duas execuções e máximo de execuções.
 $AcoesInscricao = @{
-    Registro  = @{ Texto = 'iniciar o registro no Entra ID'; Intervalo = 15; Maximo = 6 }
     Gpupdate  = @{ Texto = 'executar o gpupdate'; Intervalo = 15; Maximo = 3 }
     Recuperar = @{ Texto = 'executar o gpupdate e reiniciar a inscrição'; Intervalo = 15; Maximo = 3 }
     Reativar  = @{ Texto = 'reativar a tarefa de inscrição'; Intervalo = 5; Maximo = 3 }
@@ -200,10 +202,12 @@ $TrocasInscricaoDemo = @{
     'Enable-ScheduledTask'  = 'Invoke-AcaoDemo'
 }
 $IntervaloInscricaoDemoSegundos = 3
+$EsperaAposInscricaoDemoSegundos = 60  # do fim da simulação até o estado mudar
 $MinutosPorConsultaDemo = 8         # tempo acelerado, usado nas decisões
 
 # Acompanhamento da inscrição, criado por Update-Inscricao: Linhas do campo de
-# notificações e Thread ($null depois de encerrada)
+# notificações, Thread ($null depois de encerrada) e Fim (só com -Demo, quando a
+# simulação terminou)
 $script:Inscricao = $null
 
 # ----- Notificações, bloqueio de tela e início automático: configuração -----
@@ -569,11 +573,14 @@ function Get-EstadosOnboarding {
     máquina.
 .DESCRIPTION
     A thread avança um estado a cada 15 a 30 segundos, em tempo aleatório, e
-    para no último. Começa no segundo estado: o primeiro, o erro temporário na
-    API, não faz parte do caminho normal.
+    para no último. Começa no segundo estado: o
+    primeiro, o erro temporário na API, não faz parte do caminho normal.
+
+    Em $EstadoInscricao, não há tempo definido: a thread espera a simulação da
+    inscrição no MDM, até Resume-Simulador ser chamada.
 .OUTPUTS
-    Objeto que representa o simulador: Dados (tabela compartilhada com a
-    thread, com Estados e Estado), Runspace, PowerShell e Execucao. É passado a
+    Objeto que representa o simulador: Dados (tabela
+    compartilhada com a thread, com Estados, Estado e Retido), Runspace, PowerShell e Execucao. É passado a
     Get-EstadoOnboarding e a Stop-Simulador.
 .NOTES
     Contexto de uso: chamada por Start-FonteDemo, uma vez para cada máquina
@@ -586,6 +593,7 @@ function Start-Simulador {
     $dados = [hashtable]::Synchronized(@{
         Estados = $estados
         Estado  = $estados[1]
+        Retido  = $EstadoInscricao    # estado em que a thread espera; vazio = nenhum
     })
 
     # Só os comandos que a thread usa: um runspace completo gasta bem mais memória
@@ -604,7 +612,10 @@ function Start-Simulador {
     $ps.Runspace = $runspace
     [void]$ps.AddScript({
         for ($i = 2; $i -lt $dados.Estados.Count; $i++) {
-            Start-Sleep -Milliseconds (Get-Random -Minimum 15000 -Maximum 30001)
+            if ($dados.Estado -eq $dados.Retido) {
+                while ($dados.Retido) { Start-Sleep -Milliseconds 500 }
+            }
+            else { Start-Sleep -Milliseconds (Get-Random -Minimum 15000 -Maximum 30001) }
             $dados.Estado = $dados.Estados[$i]
         }
     })
@@ -664,6 +675,20 @@ function Stop-Simulador {
 # Só a fonte de demonstração os conhece: o resto do programa recebe e passa
 # apenas esse texto (ver a configuração no início do script).
 $script:Simuladores = @{}
+
+<#
+.SYNOPSIS
+    Libera os simuladores que esperam em $EstadoInscricao: eles seguem para o
+    próximo estado.
+.NOTES
+    Contexto de uso: chamada por Update-Inscricao, só com -Demo,
+    $EsperaAposInscricaoDemoSegundos depois do fim da simulação da inscrição.
+
+    Parâmetros: nenhum.
+#>
+function Resume-Simulador {
+    foreach ($simulador in $script:Simuladores.Values) { $simulador.Dados.Retido = '' }
+}
 
 <#
 .SYNOPSIS
@@ -1653,7 +1678,7 @@ function Get-EstadoInscricao {
     elseif (Test-ErroDefinitivo $Acompanhamento) { "Erro $($Acompanhamento.Codigo) repetido: requer correção manual." }
     elseif ($tarefa -and $tarefa.Estado -eq 'Running') { 'Inscrição em andamento...' }
     elseif ($Leitura.Entra.Dominio -eq 'NO') { 'Máquina fora do domínio.' }
-    elseif ($Leitura.Entra.Entra -eq 'NO') { 'Aguardando o registro no Entra ID.' }
+    elseif ($Leitura.Entra.Entra -eq 'NO') { 'O Windows ainda não está registrado no Entra ID.' }
     elseif ($tarefa -and $tarefa.Estado -eq 'Disabled') { 'A tarefa de inscrição está desabilitada.' }
     elseif ($tarefa -and $tarefa.Resultado -in $ResultadosInterrompida) { 'A última tentativa de inscrição foi interrompida.' }
     elseif ($Acompanhamento.Codigo) { 'Com erro, aguardando nova tentativa.' }
@@ -1668,12 +1693,11 @@ function Get-EstadoInscricao {
     Decide se há uma medida a tomar para corrigir a inscrição, e qual.
 .DESCRIPTION
     Só decide; não executa nada. Em ordem:
-      Registro   a máquina está no domínio, mas não no Entra ID
       Recuperar  há $MinutosErroProlongado minutos em erro, sem sucesso
       Gpupdate   falta a tarefa de inscrição, criada pela GPO
       Reativar   a tarefa está desabilitada
       Iniciar    a tarefa foi interrompida ou não tem execução próxima
-    Não há o que fazer fora do domínio, com a máquina já inscrita, inclusive em
+    Não há o que fazer fora do domínio ou do Entra ID, com a máquina já inscrita, inclusive em
     outro MDM, durante uma tentativa ou em um erro que exige correção manual.
 .PARAMETER Leitura
     Consulta devolvida por Get-LeituraInscricao.
@@ -1692,16 +1716,13 @@ function Get-AcaoInscricao {
     param([hashtable]$Leitura, [hashtable]$Acompanhamento, [double]$Minutos)
 
     if ($Leitura.Inscricao.Intune -or $Leitura.Inscricao.OutroMdm -or $Acompanhamento.Sucesso) { return $null }
-    if ($Leitura.Entra.Dominio -ne 'YES' -or -not $Leitura.Entra.Entra) { return $null }
+    if ($Leitura.Entra.Dominio -ne 'YES' -or $Leitura.Entra.Entra -ne 'YES') { return $null }
     $tarefa = $Leitura.Tarefa
     if ($tarefa -and $tarefa.Estado -in 'Running', 'Queued') { return $null }
 
     $nome = ''
-    if ($Leitura.Entra.Entra -ne 'YES') {
-        $nome = 'Registro'; $motivo = 'a máquina ainda não está no Entra ID'
-    }
-    elseif (Test-ErroDefinitivo $Acompanhamento) { return $null }
-    elseif ($null -ne $Acompanhamento.InicioErro -and $Minutos - $Acompanhamento.InicioErro -ge $MinutosErroProlongado) {
+    if (Test-ErroDefinitivo $Acompanhamento) { return $null }
+    if ($null -ne $Acompanhamento.InicioErro -and $Minutos - $Acompanhamento.InicioErro -ge $MinutosErroProlongado) {
         $nome = 'Recuperar'; $motivo = "a inscrição está em erro há mais de $MinutosErroProlongado minutos"
     }
     elseif (-not $tarefa) {
@@ -1755,7 +1776,6 @@ function Invoke-AcaoInscricao {
 
     try {
         switch ($nome) {
-            'Registro' { Start-ScheduledTask -TaskPath '\Microsoft\Windows\Workplace Join\' -TaskName 'Automatic-Device-Join' -ErrorAction Stop }
             'Gpupdate' { [void](Invoke-Gpupdate) }
             'Recuperar' {
                 # Conta de novo o tempo em erro antes da próxima tentativa
@@ -1863,7 +1883,7 @@ function Invoke-MonitoramentoInscricao {
 .PARAMETER Texto
     Texto da linha.
 .NOTES
-    Contexto de uso: chamada por Update-Inscricao e Stop-Inscricao. A janela
+    Contexto de uso: chamada por Update-Inscricao. A janela
     mostra a linha na próxima chamada de Update-Tela.
 #>
 function Write-LinhaInscricao {
@@ -1880,10 +1900,11 @@ function Write-LinhaInscricao {
     Começa o acompanhamento da inscrição, no momento certo, e recolhe as
     mensagens dele.
 .DESCRIPTION
-    Com -Demo, a inscrição é simulada. Começa quando a máquina chega a
-    $EstadoInscricao ou, se o agente for aberto
-    depois disso, em um estado seguinte que não seja o último. No último estado,
-    o acompanhamento é encerrado.
+    Com -Demo, a inscrição é simulada, e o estado só avança
+    $EsperaAposInscricaoDemoSegundos depois que ela termina. Começa quando a máquina chega a
+    $EstadoInscricao. É encerrado em um dos dois últimos estados da fonte, que
+    indicam uma inscrição bem-sucedida, mesmo que não detectada. Os outros estados
+    e uma falha da fonte não o interrompem.
 .NOTES
     Contexto de uso: chamada por Show-Interface, assim que a janela aparece e
     por um relógio próprio, a cada segundo, antes de Update-Tela.
@@ -1893,8 +1914,7 @@ function Write-LinhaInscricao {
 function Update-Inscricao {
     $maquina = $script:Maquina
     if (-not $script:Inscricao) {
-        $inicio = [array]::IndexOf($script:Fonte.Estados, $EstadoInscricao)
-        if ($inicio -lt 0 -or $maquina.Situacao -ne 'Ativa' -or $maquina.Posicao -lt $inicio) { return }
+        if ($maquina.Estado -ne $EstadoInscricao) { return }
 
         # As correções de -Demo são simuladas: não dependem de -TomeAcao
         $variaveis = @{ AgirNaInscricao = $TomeAcao -or $Demo }
@@ -1908,6 +1928,7 @@ function Update-Inscricao {
         $script:Inscricao = @{
             Linhas = [Collections.Generic.List[string]]::new()
             Thread = Start-SegundoPlano $FuncoesInscricao $variaveis $trocas
+            Fim    = $null
         }
         if ($Demo) { Write-LinhaInscricao 'Simulação da inscrição no MDM, em tempo acelerado e sem ações reais.' }
         else { Write-LinhaInscricao 'Consultando a inscrição no MDM...' }
@@ -1916,19 +1937,30 @@ function Update-Inscricao {
     if (-not $script:Inscricao.Thread) { return }
     $texto = ''
     while ($script:Inscricao.Thread.Mensagens.TryDequeue([ref]$texto)) { Write-LinhaInscricao $texto }
-    if ($maquina.Situacao -eq 'Concluida') { Stop-Inscricao }
+    if ($maquina.Estado -in $script:Fonte.Estados[-2, -1]) {
+        if (-not $script:Inscricao.Thread.Execucao.IsCompleted) {
+            Write-LinhaInscricao "Acompanhamento encerrado: o estado '$($maquina.Estado)' indica que a inscrição foi bem sucedida."
+        }
+        Stop-Inscricao
+    }
+    elseif ($Demo -and $script:Inscricao.Thread.Execucao.IsCompleted) {
+        # O estado simulado espera a inscrição terminar e mais um intervalo, para
+        # dar tempo de ler as notificações
+        if (-not $script:Inscricao.Fim) { $script:Inscricao.Fim = [Diagnostics.Stopwatch]::StartNew() }
+        if ($script:Inscricao.Fim.Elapsed.TotalSeconds -ge $EsperaAposInscricaoDemoSegundos) { Resume-Simulador }
+    }
 }
 
 <#
 .SYNOPSIS
     Encerra o acompanhamento da inscrição e libera a thread dele.
 .DESCRIPTION
-    As linhas já mostradas são mantidas. O que já foi pedido ao Windows continua
+    Update-Tela passa a ocultar o campo de notificações. O que já foi pedido ao Windows continua
     por conta dele. Não faz nada se o acompanhamento não tiver começado ou já
     tiver sido encerrado.
 .NOTES
-    Contexto de uso: chamada por Update-Inscricao, quando a máquina chega ao
-    último estado, e por Invoke-Agente, ao fechar o programa.
+    Contexto de uso: chamada por Update-Inscricao, quando a máquina chega a
+    um dos dois últimos estados, e por Invoke-Agente, ao fechar o programa.
 
     Parâmetros: nenhum.
 #>
@@ -1937,7 +1969,6 @@ function Stop-Inscricao {
 
     $thread = $script:Inscricao.Thread
     $script:Inscricao.Thread = $null
-    if (-not $thread.Execucao.IsCompleted) { Write-LinhaInscricao 'Acompanhamento da inscrição encerrado.' }
     Stop-SegundoPlano $thread
 }
 
@@ -1996,7 +2027,7 @@ function Get-EventosInscricaoDemo {
 .SYNOPSIS
     Simula uma consulta da inscrição, um passo do roteiro a cada chamada.
 .DESCRIPTION
-    Roteiro: registro no Entra ID, primeira tentativa, falha 1 (tentativa
+    Roteiro: espera, primeira tentativa, falha 1 (tentativa
     interrompida), nova tentativa, falha 2 (erro de rede que se prolonga), nova
     tentativa e sucesso. As correções não fazem parte dele: são decididas por
     Get-AcaoInscricao, como na inscrição real.
@@ -2020,7 +2051,6 @@ function Get-LeituraInscricaoDemo {
         Eventos = @(); Inscricao = @{ Intune = $false; OutroMdm = '' }; Erro = ''
     }
     switch ($global:ConsultaDemo) {
-        1 { $leitura.Entra.Entra = 'NO'; $leitura.Tarefa = $null }
         { $_ -in 2, 4, 8 } { $tarefa.Estado = 'Running' }
         3 { $tarefa.Resultado = '0x40010004' }    # falha 1: interrompida
         5 { $leitura.Eventos = @(@{ Id = 76; Registro = 1; Hora = Get-Date; Codigo = '0x80180010'; Texto = '' }) }    # falha 2
@@ -2248,9 +2278,9 @@ function Get-LarguraEstado {
 .SYNOPSIS
     Mostra na janela o estado atual da máquina.
 .DESCRIPTION
-    Atualiza a cor, o texto e a dica do retângulo. Mostra o campo de notificações
-    quando o acompanhamento da inscrição começa e o rola até a última linha quando
-    há linhas novas. Não consulta a fonte.
+    Atualiza a cor, o texto e a dica do retângulo. Mostra o campo de
+    notificações só durante o acompanhamento da inscrição e o rola até a última
+    linha quando há linhas novas. Não consulta a fonte.
 .PARAMETER Tela
     Tabela com os elementos da janela, montada por Show-Interface: Cor (o
     retângulo), Marca (o texto do estado) e Notas (o campo de notificações).
@@ -2271,7 +2301,10 @@ function Update-Tela {
     $Tela.Marca.FontWeight = if ($maquina.Situacao -eq 'Concluida') { 'Bold' } else { 'Normal' }
     [Windows.Automation.AutomationProperties]::SetName($Tela.Marca, "$($maquina.Nome): $($maquina.Estado)")
 
-    if (-not $script:Inscricao) { return }
+    if (-not $script:Inscricao -or -not $script:Inscricao.Thread) {
+        $Tela.Notas.Visibility = 'Collapsed'
+        return
+    }
     $Tela.Notas.Visibility = 'Visible'
     $texto = $script:Inscricao.Linhas -join "`r`n"
     if ($Tela.Notas.Text -ne $texto) {
@@ -2305,7 +2338,7 @@ function Show-Interface {
       <TextBlock x:Name="Marca" Foreground="Black" Margin="24,0" TextTrimming="CharacterEllipsis"
                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
     </Border>
-    <!-- Notificações da inscrição no MDM: oculto até ela ser acompanhada. O texto
+    <!-- Notificações da inscrição no MDM: oculto fora do acompanhamento. O texto
          pode ser selecionado e copiado. -->
     <TextBox x:Name="Notas" Visibility="Collapsed" Height="84" FontSize="11" Padding="6,4"
              IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
