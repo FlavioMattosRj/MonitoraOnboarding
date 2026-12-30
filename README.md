@@ -6,6 +6,7 @@ Scripts em PowerShell 5 para acompanhar o onboarding de máquinas em Microsoft 3
 |---|---|
 | `monitorProvisionamento.ps1` | Acompanhar várias máquinas a partir de um computador da equipe. |
 | `AgenteProvisionamento.ps1` | Rodar na própria máquina sendo provisionada e mostrar só o estado dela. Veja [Agente de provisionamento](#agente-de-provisionamento). |
+| `MonitorInscricaoMDM.ps1` | Acompanhar, na própria máquina, a inscrição no MDM (Intune) comandada por GPO. Independente dos outros. Veja [Monitor de inscrição no MDM](#monitor-de-inscrição-no-mdm). |
 
 > **Status:** em desenvolvimento, em pequenos passos. A simulação (`-Demo`) e, no agente, as ações de sincronização (`-Sync` e `-TomeAcao`) já existem; a consulta do status real ainda não. Uma função mock ocupa o lugar dela nos dois scripts.
 
@@ -126,6 +127,31 @@ Só existem no agente e só são executadas com `-TomeAcao`. Sem essa opção, o
 - Fechar a janela encerra o acompanhamento, mas não cancela o que já foi pedido ao Windows.
 
 > **Atenção:** com o mock ou com `-Demo`, só os estados são simulados. As ações de `-TomeAcao` são reais.
+
+## Monitor de inscrição no MDM
+
+Roda no console da máquina que está sendo inscrita, até o sucesso, a falha definitiva ou o tempo limite. Requer administrador: se preciso, pede a elevação e continua em outra janela.
+
+```powershell
+.\MonitorInscricaoMDM.ps1 [opções]
+```
+
+| Opção | O que faz |
+|---|---|
+| *(nenhuma)* | Só observa, com uma consulta por minuto, por até 120 minutos. |
+| `-IntervaloMinutos N` | Minutos entre as consultas, de 1 a 60. |
+| `-LimiteMinutos N` | Tempo máximo, de 1 a 1440 minutos. |
+| `-TomeAcao` | Executa o `gpupdate` se faltar a tarefa de inscrição e a inicia se não houver execução nos próximos 5 minutos. No máximo três vezes cada. |
+| `-Ajuda` | Mostra as opções. Também aceita `-Help`. |
+
+- **Sucesso:** há uma inscrição ativa com o provedor do Intune (`MS DM Server`) em `HKLM\SOFTWARE\Microsoft\Enrollments`. O evento 75 sozinho não encerra o acompanhamento.
+- **Falha definitiva:** o mesmo erro, dos que exigem correção, em três eventos 76 seguidos. Os erros conhecidos ficam em `$ErrosMdm`, no início do script. Erros transitórios ou desconhecidos não encerram.
+- **Falhas anteriores à abertura:** a última é informada, mas não conta.
+- **Log:** cada execução grava um arquivo em `%ProgramData%\MonitorInscricaoMDM`.
+
+Códigos de saída, próprios deste script: 0, inscrita; 1, falha definitiva; 2, parâmetro inválido; 3, tempo esgotado; 4, elevação não concedida; 5, erro inesperado.
+
+> **Atenção:** testado só com cenários simulados. Falta validar em uma máquina real em inscrição.
 
 ## Estados do onboarding
 
